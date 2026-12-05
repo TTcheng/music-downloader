@@ -81,7 +81,7 @@ body {
     animation: pulse 1.5s infinite;
 }
 
-/* 发现页卡片网格 */
+/* 发现页卡片网格（排行榜 / 热门歌单共用） */
 .discover-card {
     cursor: default;
     transition: transform 0.15s, box-shadow 0.15s;

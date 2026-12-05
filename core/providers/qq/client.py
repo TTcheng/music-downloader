@@ -808,38 +808,50 @@ class QqClient:
     # 发现接口（排行榜 / 推荐歌单）
     # ------------------------------------------------------------------
     def get_toplists(self) -> list[dict]:
-        """获取所有排行榜列表
+        """获取所有排行榜列表（/top/get_category，两层 group→toplist 拍平）
 
         Returns:
             [{"id"(topId),"name","description","update_frequency",
-              "cover_img_url","track_count":0}, ...]
-            track_count 固定 0：上游 songList 仅为前 3 首预览，不能作曲目数；
+              "cover_img_url","track_count":0,"addable":bool}, ...]
+            track_count 固定 0：上游 songs 仅为前 3 首预览，不能作曲目数；
             真实曲目数在 get_playlist_detail 走 /top/{id}/detail 时以
             total_num 回填
         """
         result = self._request("/top/get_category")
         groups = result.get("group") or []
-        out = []
+        out: list[dict] = []
         for g in groups:
+            if not isinstance(g, dict):
+                continue
             for t in (g.get("toplist") or []):
+                if not isinstance(t, dict):
+                    continue
+                if t.get("id") is None:
+                    logger.warning("QQ榜单条目缺少 id，已跳过: %r", t.get("name"))
+                    continue
                 # addable：预览条目是否含可下载歌曲标识。非歌曲类榜单（专辑/
                 # 有声/MV 销量榜）预览条目 id=0 且无 mid，详情接口顶层 songs
-                # 恒为空（2026-09-27 实测 23/75/134/201/502/506），前端据此
-                # 置灰添加按钮。预览为空属未知（如上游坏榜 138），保守视为
-                # 可添加，误判由 api.add_playlist 的 get_toplist_meta 守门兜底。
+                # 恒为空（2026-09-27 实测 23/75/134/201/502/506，2026-12-03
+                # 复测仍成立），前端据此置灰添加按钮。预览为空属未知（如上游
+                # 坏榜 138），保守视为可添加，误判由 api.add_playlist 的
+                # get_toplist_meta 守门兜底。
                 # 注意：toplist 条目的 songs 预览字段无既有消费先例，字段路径
                 # 以 2026-09-27 全量实测（46 榜）为基线，上游改版需重做实测。
                 preview = t.get("songs") or []
-                has_song = any(
-                    isinstance(s, dict) and (s.get("mid") or s.get("id"))
-                    for s in preview
-                )
+                has_song = False
+                for s in preview:
+                    if not isinstance(s, dict):
+                        continue
+                    if s.get("mid") or s.get("id"):
+                        has_song = True
+                        break
                 out.append({
                     "id": t.get("id"),
                     "name": t.get("name") or t.get("title_detail") or "",
                     "description": t.get("intro") or "",
                     "update_frequency": t.get("period") or t.get("update_time") or "",
-                    "cover_img_url": _fix_img_url(t.get("head_pic_url") or t.get("front_pic_url") or ""),
+                    "cover_img_url": _fix_img_url(
+                        t.get("head_pic_url") or t.get("front_pic_url") or ""),
                     "track_count": 0,
                     "addable": has_song or not preview,
                 })
@@ -860,8 +872,12 @@ class QqClient:
             return [], 0
         result = self._request("/recommend/get_recommend_songlist")
         lst = result.get("songlists") or []
-        playlists = []
-        for item in lst[:limit]:
+        playlists: list[dict] = []
+        for item in lst:
+            if not isinstance(item, dict):
+                continue
+            if len(playlists) >= limit:
+                break
             try:
                 pid = int(item.get("id"))
             except (TypeError, ValueError):
@@ -871,8 +887,8 @@ class QqClient:
                 "id": pid,
                 "name": item.get("title") or "",
                 "cover_img_url": _fix_img_url(item.get("picurl") or ""),
-                "play_count": item.get("listennum") or 0,
-                "track_count": item.get("songnum") or 0,
+                "play_count": _safe_int(item.get("listennum")),
+                "track_count": _safe_int(item.get("songnum")),
                 "creator": item.get("creator_nick") or "",
                 "description": item.get("desc") or "",
             })

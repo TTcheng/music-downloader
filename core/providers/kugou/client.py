@@ -1112,10 +1112,10 @@ class KuGouClient:
         return norms
 
     # ------------------------------------------------------------------
-    # 发现接口（仅榜单；歌单曲目接口不可用，接口文档 §6.3）
+    # 发现接口（榜单清单 / 热门歌单 / 分类）
     # ------------------------------------------------------------------
     def get_toplists(self) -> list[dict]:
-        """获取所有排行榜列表（/rank/list，实测 57 个榜，扁平结构）
+        """获取所有排行榜列表（/rank/list，实测 56 个榜，扁平结构）
 
         Returns:
             [{"id"(rankid),"name","description","update_frequency",
@@ -1123,17 +1123,23 @@ class KuGouClient:
             track_count 固定 0：上游无此字段，真实曲目数在
             get_playlist_detail 走 /rank/audio 时以 total 回填
         """
-        return [
-            {
+        out: list[dict] = []
+        for r in self._load_ranks():
+            if not isinstance(r, dict):
+                continue
+            if r.get("rankid") is None:
+                logger.warning("酷狗榜单条目缺少 rankid，已跳过: %r", r.get("rankname"))
+                continue
+            out.append({
                 "id": r.get("rankid"),
                 "name": r.get("rankname") or "",
                 "description": r.get("intro") or "",
                 "update_frequency": r.get("update_frequency") or "",
-                "cover_img_url": fix_cover_url(r.get("banner_9") or r.get("imgurl") or ""),
+                "cover_img_url": fix_cover_url(
+                    r.get("banner_9") or r.get("imgurl") or ""),
                 "track_count": 0,
-            }
-            for r in self._load_ranks()
-        ]
+            })
+        return out
 
     def _load_ranks(self) -> list[dict]:
         """加载 /rank/list 榜单清单（模块级缓存，按 base_url 分桶）
@@ -1304,6 +1310,7 @@ class KuGouClient:
         start = offset % page_size
         collected: list[dict] = []
         total = 0
+        has_next = None
         empty_retry_done = False           # sort=1 偶发空页（实测），回退 sort=2 重试一次
         seen_pids: set[int] = set()        # 去重（顺带修上游重复项）
         # 页数硬上限：本页所有 specialid 都无法转 int 时 collected 不增长、
@@ -1342,6 +1349,8 @@ class KuGouClient:
             for it in seg:
                 if len(collected) >= limit:
                     break
+                if not isinstance(it, dict):
+                    continue
                 try:
                     pid = int(it.get("specialid"))
                 except (TypeError, ValueError):
@@ -1354,7 +1363,7 @@ class KuGouClient:
                     "name": str(it.get("specialname") or ""),
                     "cover_img_url": fix_cover_url(
                         it.get("imgurl") or it.get("flexible_cover") or it.get("pic") or ""),
-                    "play_count": it.get("play_count") or 0,
+                    "play_count": _safe_int(it.get("play_count")) or 0,
                     "track_count": 0,      # 上游列表不提供曲目数
                     "creator": str(it.get("nickname") or it.get("singername") or ""),
                     "description": str(it.get("intro") or ""),
@@ -1382,13 +1391,23 @@ class KuGouClient:
         body = self._request("/playlist/tags")
         mapping: dict[str, int] = {}
         for node in body.get("data") or []:
-            try:
-                mapping[str(node.get("tag_name"))] = int(node.get("tag_id"))
-            except (TypeError, ValueError):
+            if not isinstance(node, dict):
                 continue
-            for son in node.get("son") or []:
+            # 空名守门：str(None) == "None" 会凭空造出名为 "None" 的分类项
+            name = str(node.get("tag_name") or "").strip()
+            if name:
                 try:
-                    mapping[str(son.get("tag_name"))] = int(son.get("tag_id"))
+                    mapping[name] = int(node.get("tag_id"))
+                except (TypeError, ValueError):
+                    pass
+            for son in node.get("son") or []:
+                if not isinstance(son, dict):
+                    continue
+                sname = str(son.get("tag_name") or "").strip()
+                if not sname:
+                    continue
+                try:
+                    mapping[sname] = int(son.get("tag_id"))
                 except (TypeError, ValueError):
                     continue
         if mapping:
