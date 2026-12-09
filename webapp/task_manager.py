@@ -39,10 +39,22 @@ from models import (
     db_conn,
     get_api_base_url,
 )
-from core.downloader import DownloadAborted, Downloader, build_filename, sanitize_filename
+from core.downloader import (
+    DownloadAborted,
+    Downloader,
+    build_filename,
+    sanitize_filename,
+)
 from core.metadata import write_tags
 from core.providers.netease import NeteaseProvider
 from core.providers import get_provider
+from failure_reasons import (
+    ReasonCode,
+    TERMINAL_REASONS,
+    classify_fetch,
+    classify_transfer,
+    render,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +69,22 @@ else:
 _HOURLY_PAUSE_SECONDS = 1800
 
 # 入队互斥锁（#17）：三处入队入口（_sync_playlist / download_single_song /
-# retry_failed）的「查重 → 删旧 → 插入 → put 队列」临界区必须整体原子，
-# 否则定时同步与手动重试并发时可产生同歌双 pending 任务（worker 串行处理
-# 两次）。锁粒度 = 单首入库动作（indexed 查询 + commit，毫秒级），不同入口
-# 之间可穿插；队列自身线程安全，put 必须在锁内保证"已入队者必可被查重看到"。
+# retry_failed）的「查重 → 插入 → put 队列」临界区必须整体原子，否则定时同步
+# 与手动重试并发时可产生同歌双 pending 任务（worker 串行处理两次）。
+# 0.8.3 起 _sync_playlist 由「逐首一次性提交」改为「整批单事务提交」，临界区
+# 相应扩大为一个歌单的全部写事务（200 首约数十毫秒，search/单曲入口会短暂
+# 等待）；队列 put 仍在锁内且在事务提交之后，保证"已入队者必可被查重看到"。
 _enqueue_lock = threading.Lock()
+
+# 单事务最多落库行数：limit_count 上限 9999，超限拆多个事务以限制写锁持有时间
+_SYNC_BATCH_ROWS = 5000
+
+# 上游拉取失败的统一原因文案（供 API 组装「歌单「X」同步失败：...」）
+_SYNC_FETCH_FAIL_REASON = "无法获取歌单详情（上游无响应或歌单不存在）"
+
+
+class SyncBusyError(RuntimeError):
+    """同一歌单已有同步在执行（互斥拒绝；手动入口据此返回明确提示）"""
 
 
 def _month_start() -> datetime:
@@ -95,6 +118,19 @@ def _safe_int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _describe_download_failure(downloader, tried_n: int) -> tuple[str, str]:
+    """downloader.download() 返回 None 时的 (reason_code, 失败文案)
+
+    download() 重试耗尽只返回 None，末次原因在 downloader.last_error。
+    分类与文案统一由 ``failure_reasons`` 生成（方案 0.8.5）：
+    大小不足、HTTP 状态、超时、连接中断、本地写入等各自成码，
+    本地写入（transfer.local_io）为终态，调用方据此不换号。
+    """
+    err = getattr(downloader, "last_error", None)   # 旧打桩对象无此属性
+    code, detail = classify_transfer(err)
+    return code, render(code, detail, tried_n=tried_n)
 
 
 def _fetch_meta_with_retry(client, sid: str, write_lyric: bool, retries: int = 1):
@@ -380,6 +416,17 @@ class TaskManager:
         # 存在一个窗口，只按"当前任务"比对会把落在窗口内的暂停/删除请求丢掉。
         self._abort: dict[int, str] = {}
         self._pause_all = False
+        # ------------------------------------------------------------------
+        # 歌单同步互斥（P4）：按 (platform, playlist_id) 各一把锁
+        # ------------------------------------------------------------------
+        # 粒度取「单歌单」而非全局单锁：不同歌单可并行（定时同步与手动同步
+        # 撞同一歌单时才互斥）。_sync_locks_guard 只保护字典本身的并发创建。
+        self._sync_locks_guard = threading.Lock()
+        self._sync_locks: dict[tuple[str, int], threading.Lock] = {}
+        # 当前任务所处阶段（schedule/fetch/meta/transfer），仅单 worker 线程读写；
+        # 阶段边界在 _process_task/_download_with_account 内更新，
+        # worker 兜底失败文案据此给出「阶段」而不外显 None（B19）
+        self._cur_stage: str = "internal"
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -557,6 +604,19 @@ class TaskManager:
     # ------------------------------------------------------------------
     # 同步歌单
     # ------------------------------------------------------------------
+    def _acquire_sync_lock(self, platform: str, playlist_id: int):
+        """尝试取「单歌单同步」锁（非阻塞）；成功返回锁对象，忙碌返回 None
+
+        调用方必须 try/finally 释放，否则该歌单会永久停留在「正在同步中」。
+        """
+        key = (platform, int(playlist_id))
+        with self._sync_locks_guard:
+            lock = self._sync_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._sync_locks[key] = lock
+        return lock if lock.acquire(blocking=False) else None
+
     def _sync_all_playlists(self) -> None:
         """定时任务：扫描所有已启用的歌单，把新歌加入下载队列"""
         playlists = models.list_playlists(only_enabled=True)
@@ -572,18 +632,33 @@ class TaskManager:
         for platform, group in groups.items():
             client = self._get_client_default(platform=platform)
             for pl_id, pl_name in group:
+                # 与手动同步互斥：同一歌单正在同步时跳过本轮（无人值守路径不排队，
+                # 避免两次同步叠加；下一轮定时同步自会补上）
+                lock = self._acquire_sync_lock(platform, pl_id)
+                if lock is None:
+                    logger.info("歌单 [%s] 正在同步中，本轮定时同步跳过", pl_name)
+                    continue
                 try:
                     self._sync_playlist(client, pl_id, platform=platform)
                 except Exception as e:
                     logger.exception("同步歌单 %s 失败: %s", pl_name, e)
+                finally:
+                    lock.release()
 
-    def _sync_playlist(self, client: NeteaseProvider, playlist_id: int, platform: str = "netease") -> int:
+    def _sync_playlist(self, client: NeteaseProvider, playlist_id: int, platform: str = "netease",
+                       errors: list | None = None) -> int:
         """同步单个歌单：拉取歌曲列表，过滤已下载，入队
 
         Args:
             client: Provider 实例
             playlist_id: 歌单 ID
             platform: 平台标识，默认 netease
+            errors: 可选出参；拉取上游失败时追加 (歌单名, 原因)。仍返回 0，
+                以保持「返回新增数」的既有 int 契约与定时路径的单歌单容错
+
+        0.8.3 实现要点（原为逐首 5~6 次建连 + 逐首提交，约 22ms/首）：
+        1. 去重改为「一次读连接求 4 个集合」，判定顺序与逐首链路逐条一致
+        2. skipped + pending 合并为单事务落库，提交后再入队
         """
         pl = models.get_playlist(playlist_id)
         if not pl:
@@ -596,118 +671,175 @@ class TaskManager:
         except Exception as e:
             # 上游/解析层异常不得穿透到 sync_all：单歌单失败不拖垮整批同步
             logger.exception("拉取歌单 %s 详情失败: %s", pl_name, e)
+            if errors is not None:
+                errors.append((pl_name, _SYNC_FETCH_FAIL_REASON))
             return 0
         if not detail:
+            # 上游静默失败（网易云 _request 重试耗尽返回 -1）在此表现为空 dict：
+            # 必须让调用方看见，否则会被报成「已加入 0 首新歌」的成功
+            logger.warning("拉取歌单 %s 详情为空（上游无响应或歌单不存在）", pl_name)
+            if errors is not None:
+                errors.append((pl_name, _SYNC_FETCH_FAIL_REASON))
             return 0
         tracks = detail.get("tracks") or []
 
-        # 歌单同步时间/曲目数必须显式 UPDATE 落库（直连后原地赋值不会落库）
-        with db_conn(write=True) as conn:
-            models.update_playlist(
-                conn, playlist_id,
-                track_count=detail.get("track_count", len(tracks)),
-                last_synced_at=datetime.now(),
-            )
-
-        new_tracks = []
-        excluded_count = 0
-        failed_skipped = 0
+        # 第一遍：元素类型守卫 + 无 id 主键守门（必须在任何去重查询之前）
+        # 元素守卫与 search_and_download / download_album 对齐：上游返回 str/None
+        # 元素时 .get 抛 AttributeError，会被 _sync_all_playlists 的 per-item
+        # except 吞掉 → 该歌单本轮静默中断、新增 0 首，而自动同步是无人值守路径
+        valid: list[tuple[str, dict]] = []
         for t in tracks:
-            # 元素类型守卫（与 search_and_download:797 / download_album:879 对齐）：
-            # 上游返回 str/None 元素时 .get 抛 AttributeError，会被
-            # _sync_all_playlists 的 per-item except 吞掉 → 该歌单本轮
-            # 静默中断、新增 0 首，而自动同步是无人值守路径
             if not isinstance(t, dict):
                 continue
             # 无 id 的占位曲目（上游失效；QQ mid 缺失等）：跳过并入日志，
             # 避免 str(None) == "None" 进入 Song 主键，把该歌永久卡成"已下载"。
-            # 必须在去重查询之前拦下，否则 "None" 会先进入下面两条 query。
             sid = str(t.get("id") or "")
             if not sid:
                 logger.warning("歌单 %s 存在无 id 曲目，已跳过: name=%r", pl_name, t.get("name"))
                 continue
-            existing = models.get_success_song(sid, platform)
-            if existing:
+            valid.append((sid, t))
+
+        # 一次读连接求全部去重集合 + 排除配置（原逐首 5~6 次建连在此收敛为 1 次）
+        sids = [sid for sid, _ in valid]
+        with db_conn() as conn:
+            exclude_on = self._exclude_enabled("playlist", conn=conn)
+            keywords = self._exclude_keywords(conn=conn) if exclude_on else []
+            success_ids = models.find_success_song_ids_in(sids, platform, conn=conn)
+            active_ids = models.find_task_song_ids_in(
+                sids, platform, statuses=ACTIVE_TASK_STATUSES, conn=conn)
+            failed_in_pl = models.find_task_song_ids_in(
+                sids, platform, statuses=("failed",), playlist_id=playlist_id, conn=conn)
+            existing_in_pl = models.find_task_song_ids_in(
+                sids, platform, playlist_id=playlist_id, conn=conn)
+
+        # 第二遍：按原判定顺序分类（已下载 → 在途 → 本歌单 failed → 排除 → 新歌）
+        skipped_tasks: list[DownloadTask] = []
+        pending_tasks: list[DownloadTask] = []
+        excluded_count = 0
+        failed_skipped = 0
+        seen_skipped: set[str] = set()
+        seen_pending: set[str] = set()
+        for sid, t in valid:
+            _tname = t.get("name") or ""
+            _tartists = t.get("artists") or ""
+            if sid in success_ids:
                 # 已下载：在当前歌单记录一条"已下载"任务（不重复下载）
                 # 原 filter_by(song_id, playlist_id, platform)：必须带歌单维度
-                already = models.find_task(sid, platform, playlist_id=playlist_id)
-                if not already:
-                    task = DownloadTask(
-                        platform=platform,
-                        song_id=sid,
-                        song_name=t.get("name") or "",
-                        artists=t.get("artists") or "",
-                        playlist_id=playlist_id,
-                        playlist_name=pl_name,
-                        status="skipped",
-                        progress=100,
-                    )
-                    models.create_task(task)
+                # 同一 sid 在同一歌单重复出现时只落一行（无唯一约束，见方案 §2.1-2）
+                if sid in existing_in_pl or sid in seen_skipped:
+                    continue
+                seen_skipped.add(sid)
+                skipped_tasks.append(DownloadTask(
+                    platform=platform,
+                    song_id=sid,
+                    song_name=_tname,
+                    artists=_tartists,
+                    playlist_id=playlist_id,
+                    playlist_name=pl_name,
+                    status="skipped",
+                    progress=100,
+                ))
                 continue
             # ① 既有全局在途去重（语义不变：pending/downloading 跨歌单拦截，防止重复下载）
-            if models.find_active_task(sid, platform):
+            if sid in active_ids:
                 continue
             # ② 同歌单内已有 failed 终态 → 自动同步不再重试
             # （限定本歌单：A 歌单失败过的歌，B 歌单首次同步仍可尝试；手动 /api/retry 不受影响）
-            if models.find_task(sid, platform, playlist_id=playlist_id, status="failed"):
+            if sid in failed_in_pl:
                 failed_skipped += 1
                 continue
-            # 排除关键字过滤（仅当 scope 包含 playlist 时）
-            _tname = t.get("name") or ""
-            _tartists = t.get("artists") or ""
-            if self._exclude_enabled("playlist") and self._should_exclude(_tname, _tartists):
+            # 排除关键字过滤（仅当 scope 包含 playlist 时；关键字已在循环外读取）
+            if exclude_on and self._should_exclude(_tname, _tartists, keywords=keywords):
                 excluded_count += 1
                 logger.info("歌单同步跳过(命中排除关键字): %s - %s", _tartists, _tname)
                 continue
-            new_tracks.append(t)
+            if sid in seen_pending:
+                continue
+            seen_pending.add(sid)
+            pending_tasks.append(DownloadTask(
+                platform=platform,
+                song_id=sid,
+                song_name=_tname,
+                artists=_tartists,
+                playlist_id=playlist_id,
+                playlist_name=pl_name,
+                status="pending",
+                fee=t.get("fee", 0),
+            ))
 
-        for t in new_tracks:
-            # 入队原子性（#17）：锁内「查重 + 插入」处于同一写事务，
-            # 查重与插入之间无并发窗口；lastrowid 才是真实 pk（否则队列收到 None）
-            with _enqueue_lock:
-                sid_new = str(t.get("id") or "")
-                task = DownloadTask(
-                    platform=platform,
-                    song_id=sid_new,
-                    song_name=t.get("name") or "",
-                    artists=t.get("artists") or "",
-                    playlist_id=playlist_id,
-                    playlist_name=pl_name,
-                    status="pending",
-                    fee=t.get("fee", 0),
-                )
+        # 单事务批量落库（0.8.3）：skipped + pending 一次性提交（原为逐首一次
+        # BEGIN IMMEDIATE/COMMIT，200 首约 1.2 s）；update_playlist 并入同一事务
+        # 省一次提交；超 _SYNC_BATCH_ROWS 行时拆多个事务，限制写锁持有时间。
+        jobs = [("skipped", task) for task in skipped_tasks]
+        jobs.extend(("pending", task) for task in pending_tasks)
+        meta_written = False
+        with _enqueue_lock:
+            # 空批次也要落 update_playlist（同步时间/曲目数），故按 max(1) 切片
+            for start in range(0, max(len(jobs), 1), _SYNC_BATCH_ROWS):
+                chunk = jobs[start:start + _SYNC_BATCH_ROWS]
+                pks: list[int] = []
                 with db_conn(write=True) as conn:
-                    if models.find_active_task(sid_new, platform, conn=conn):
-                        continue
-                    new_pk = models.insert_task(conn, task)
-                self._task_queue.put(new_pk)
+                    if not meta_written:
+                        # 歌单同步时间/曲目数必须显式 UPDATE 落库（直连后原地赋值不会落库）
+                        models.update_playlist(
+                            conn, playlist_id,
+                            track_count=detail.get("track_count", len(tracks)),
+                            last_synced_at=datetime.now(),
+                        )
+                        meta_written = True
+                    for kind, task in chunk:
+                        # 入队原子性（#17）：锁内「查重 + 插入」同一写事务，
+                        # 查重与插入之间无并发窗口
+                        if kind == "pending" and models.find_active_task(
+                                task.song_id, platform, conn=conn):
+                            continue
+                        pks.append(models.insert_task(conn, task))
+                # 逐批「先提交后入队」：worker 收到 pk 时该行必然已可查；若后续
+                # 批次失败，本批已提交的行仍会入队，不会留下无人处理的 pending
+                for pk in pks:
+                    self._task_queue.put(pk)
 
         logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
-                    pl_name, len(new_tracks), excluded_count, failed_skipped)
-        return len(new_tracks)
+                    pl_name, len(pending_tasks), excluded_count, failed_skipped)
+        return len(pending_tasks)
 
-    def sync_playlist(self, playlist_id: int, platform: str = "netease") -> int:
+    def sync_playlist(self, playlist_id: int, platform: str = "netease",
+                      errors: list | None = None) -> int:
         """同步单个歌单
 
         Args:
             playlist_id: 歌单 ID
             platform: 平台标识（歌单记录已有平台时以记录为准）
+            errors: 可选出参；上游拉取失败时追加 (歌单名, 原因)
 
         Returns:
             新增到下载队列的歌曲数
+
+        Raises:
+            SyncBusyError: 该歌单已有同步在执行（互斥，调用方须给出明确提示）
         """
         # 优先从 Playlist 记录读取平台归属
         pl = models.get_playlist(playlist_id)
         if pl:
             platform = pl.platform or platform or "netease"
-        client = self._get_client_default(platform=platform)
-        return self._sync_playlist(client, playlist_id, platform=platform)
+        lock = self._acquire_sync_lock(platform, playlist_id)
+        if lock is None:
+            raise SyncBusyError(f"歌单 {playlist_id} 正在同步中")
+        try:
+            client = self._get_client_default(platform=platform)
+            return self._sync_playlist(client, playlist_id, platform=platform,
+                                       errors=errors)
+        finally:
+            lock.release()
 
-    def sync_all(self, platform: str = "netease") -> int:
+    def sync_all(self, platform: str = "netease", errors: list | None = None,
+                 skipped_busy: list | None = None) -> int:
         """同步所有已启用的歌单
 
         Args:
             platform: 平台标识（歌单记录已有平台时以记录为准）
+            errors: 可选出参；上游拉取失败时追加 (歌单名, 原因)
+            skipped_busy: 可选出参；因「正在同步中」被跳过的歌单名
 
         Returns:
             新增到下载队列的歌曲总数
@@ -724,41 +856,59 @@ class TaskManager:
         for plat, group in groups.items():
             client = self._get_client_default(platform=plat)
             for pl_id, pl_name in group:
+                # 互斥：忙碌歌单跳过并上报（等待会在前端制造第二个长请求，
+                # 与「已超时但仍后台执行」叠加成并发同步）
+                lock = self._acquire_sync_lock(plat, pl_id)
+                if lock is None:
+                    logger.info("歌单 [%s] 正在同步中，同步全部跳过该歌单", pl_name)
+                    if skipped_busy is not None:
+                        skipped_busy.append(pl_name)
+                    continue
                 # 单歌单容错：一个坏歌单不得让「同步全部」整批中断，
                 # 后排歌单仍能正常入库（与 _sync_all_playlists 的 per-item except 对齐）
                 try:
-                    total += self._sync_playlist(client, pl_id, platform=plat)
+                    total += self._sync_playlist(client, pl_id, platform=plat,
+                                                 errors=errors)
                 except Exception as e:
                     logger.exception("同步歌单 %s 失败: %s", pl_name, e)
+                finally:
+                    lock.release()
         return total
 
     # ------------------------------------------------------------------
     # 排除关键字过滤 + 搜索下载
     # ------------------------------------------------------------------
-    def _should_exclude(self, name: str, artists: str = "") -> bool:
+    def _exclude_keywords(self, conn=None) -> list[str]:
+        """读取排除关键字配置（英文逗号分隔，去空白、丢弃空项）
+
+        conn 可复用调用方已持有的读连接（歌单同步在循环外一次性读取）。
+        """
+        keywords_str = Setting.get("exclude_keywords", "", conn=conn)
+        return [k.strip() for k in keywords_str.split(",") if k.strip()]
+
+    def _should_exclude(self, name: str, artists: str = "",
+                        keywords: list[str] | None = None) -> bool:
         """检查歌曲是否命中排除关键字
 
-        读取 exclude_keywords 配置（英文逗号分隔），对每个关键字做
-        大小写不敏感子串匹配，同时检查歌名和歌手名，命中任意一个返回 True。
+        对每个关键字做大小写不敏感子串匹配，同时检查歌名和歌手名，命中任意
+        一个返回 True。关键字默认按次读取配置；批量场景（歌单同步）由调用方
+        在循环外读取后经 keywords 传入，避免每首一次 Setting.get。
         """
-        keywords_str = Setting.get("exclude_keywords", "")
-        if not keywords_str:
-            return False
-        # 按英文逗号分割，去除空白，忽略空字符串
-        keywords = [k.strip() for k in keywords_str.split(",") if k.strip()]
-        if not keywords:
+        kws = self._exclude_keywords() if keywords is None else keywords
+        if not kws:
             return False
         haystack = f"{name} {artists}".lower()
-        for kw in keywords:
+        for kw in kws:
             if kw.lower() in haystack:
                 return True
         return False
 
-    def _exclude_enabled(self, scope: str) -> bool:
+    def _exclude_enabled(self, scope: str, conn=None) -> bool:
         """检查指定场景是否启用排除过滤
 
         Args:
             scope: "playlist" 或 "search"
+            conn: 可选读连接（复用调用方连接，减少建连）
 
         Returns:
             True 表示该场景应应用排除过滤
@@ -767,7 +917,7 @@ class TaskManager:
             exclude_scope 配置为逗号分隔字符串（如 "playlist,search"）。
             兼容旧值 "both"（自动当作两者都启用）。
         """
-        setting_scope = Setting.get("exclude_scope", "playlist,search")
+        setting_scope = Setting.get("exclude_scope", "playlist,search", conn=conn)
         # 兼容旧值 both
         if setting_scope == "both":
             return True
@@ -1019,6 +1169,9 @@ class TaskManager:
                 pk = self._task_queue.get(timeout=1)
             except queue.Empty:
                 continue
+            # 阶段默认值：_process_task 内会按边界改写；异常发生在阶段更新
+            # 之前时按 internal 归因，避免沿用上一个任务的阶段（B19）
+            self._cur_stage = "internal"
             try:
                 self._process_task(pk)
             except DownloadAborted:
@@ -1027,11 +1180,16 @@ class TaskManager:
                 # _mark_failed_by_pk，把 paused 任务错误地改写为 failed
                 logger.info("任务 %s 已被用户中止", pk)
             except Exception as e:
-                logger.exception("处理任务 %s 异常: %s", pk, e)
+                logger.exception("处理任务 %s 时中断: %s", pk, e)
+                stage = self._cur_stage or "internal"
                 try:
-                    self._mark_failed_by_pk(pk, f"处理异常: {e}")
+                    self._mark_failed_by_pk(
+                        pk,
+                        render(ReasonCode.INTERNAL_UNEXPECTED,
+                               {"stage": stage, "type": type(e).__name__}),
+                    )
                 except Exception:
-                    logger.exception("标记任务 %s 失败状态时再次异常", pk)
+                    logger.exception("标记任务 %s 失败状态时再次出错", pk)
             finally:
                 self._task_queue.task_done()
 
@@ -1091,6 +1249,8 @@ class TaskManager:
 
     def _process_task(self, task_pk: int) -> None:
         """处理单个下载任务（支持多账号）"""
+        # 阶段 1/4：调度（选号/额度判定，尚未进入取流）
+        self._cur_stage = "schedule"
         task = models.get_task(task_pk)
         if not task:
             # 任务行已消失（已被删除）：丢弃本 pk 的残留中止登记。必须清理：
@@ -1166,12 +1326,13 @@ class TaskManager:
                 # ② 有月额度未满账号但小时限额满 → 等待恢复后自动继续
                 # ③ 其余（无账号/月额度满且无小时限满账号）→ 失败
                 if not self._account_selector.any_monthly_available(platform=platform):
-                    self._mark_failed_by_pk(task_pk, "全部账号月额度已满，请跨月后重试或调整账号额度配置")
+                    self._mark_failed_by_pk(task_pk, render(ReasonCode.ACC_MONTHLY_FULL))
                     return
                 if self._account_selector.all_hourly_limited(platform=platform):
                     self._wait_for_hourly_quota(task_pk, platform)
                     return
-                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name, "无可用账号（全部达额度或未配置）", platform=platform)
+                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
+                                  render(ReasonCode.ACC_NONE), platform=platform)
                 return
 
             if mode == "round_robin":
@@ -1220,7 +1381,7 @@ class TaskManager:
             with db_conn(write=True) as conn:
                 models.update_task(
                     conn, task_pk, status="pending", progress=0,
-                    error_msg="所有账号小时限额已满，等待恢复后自动继续",
+                    error_msg=render(ReasonCode.ACC_HOURLY_FULL),
                 )
 
         deadline = time.time() + _HOURLY_PAUSE_SECONDS
@@ -1307,6 +1468,8 @@ class TaskManager:
             return
 
         # 获取下载链接（quality_fallback 开启时沿音质链逐档回退，取实际生效档）
+        # 阶段 2/4：取流
+        self._cur_stage = "fetch"
         if quality_fallback:
             url_info, actual_level = client.get_song_url_with_fallback(str(sid), level)
         else:
@@ -1319,20 +1482,13 @@ class TaskManager:
         # 视同取流失败处理（换更高权益账号可能拿到完整音源）；
         # QQ/酷狗 is_trial 恒为 False，不受影响
         if not url or url_info.get("is_trial"):
-            # 失败原因分类（诊断字段经 _transform 透传）：
-            # err 非空=接口/鉴权级失败；code=-110=真无音源；is_trial=试听片段
-            err = url_info.get("err") or ""
-            code = url_info.get("code")
-            if err:
-                reason = f"取流失败[{err}]"
-            elif code == -110:
-                reason = "无音源（已下架或版权限制）"
-            elif url_info.get("is_trial"):
-                reason = "试听片段（会员未生效或权益不足）"
-            else:
-                reason = "无可用音源"
-            if code == -110 and not err:
-                # 无音源与账号/音质均无关：换号重试无意义，直接终态
+            # 分类依据为 provider 输出的 err_kind（err 仅日志），
+            # 轨迹取首个 fatal 作主因（多档失败、末档非 fatal 不覆盖）
+            reason_code, detail = classify_fetch(url_info)
+            reason = render(reason_code, detail, tried_n=len(tried),
+                            trace=url_info.get("fallback_trace"))
+            if reason_code in TERMINAL_REASONS:
+                # 无音源 / 需单独付费：与账号、音质均无关，换号重试无意义
                 self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
                                   reason, account_id=account.id, platform=account.platform)
                 return
@@ -1342,7 +1498,8 @@ class TaskManager:
                     account.id, prefer_non_vip, fee,
                     platform=account.platform or "netease", exclude=tried)
                 if next_acc and next_acc.id != account.id:
-                    logger.info("账号 %s 失败(%s)，切换到 %s 重试", account.name, reason, next_acc.name)
+                    logger.info("账号 %s 未取到直链(%s)，切换到 %s 重试",
+                                account.name, reason_code, next_acc.name)
                     self._download_with_account(task_pk, next_acc, sid, sname, artists, pl_id, pl_name,
                                                 level, write_meta, write_lyric, switch_on_fail=True,
                                                 prefer_non_vip=prefer_non_vip, fee=fee, tried=tried,
@@ -1350,7 +1507,7 @@ class TaskManager:
                                                 abort_check=abort_check)
                     return
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"{reason}（已尝试 {len(tried)} 个账号）", account_id=account.id, platform=account.platform)
+                              reason, account_id=account.id, platform=account.platform)
             return
 
         # 只有有 url 时才取扩展名和大小
@@ -1364,16 +1521,19 @@ class TaskManager:
             return
 
         # 获取歌曲详情与歌词（空结果瞬时重试兜底）
+        # 阶段 3/4：元数据
+        self._cur_stage = "meta"
         meta, lyric, tlyric = _fetch_meta_with_retry(client, str(sid), write_lyric)
         cover_url = meta.get("cover_url", "")
         album_name = meta.get("album", "")
         duration_ms = meta.get("duration_ms", 0)
         year = meta.get("year", "")
 
-        # 歌名权威化：详情接口的 title 是纯歌名（酷狗歌单上游 name 为
+        # 歌名权威化：详情接口的 title 是权威曲名（酷狗歌单上游 name 为
         # 「歌手 - 歌名」合并串，实测 /krm/audio 返回纯歌名），非空时
         # 覆盖任务记录——文件名/标签/Song 入库随之统一（零额外请求，
-        # 详情本来就要取封面；QQ 无单曲详情接口时 title 为空自然回退）
+        # 详情本来就要取封面；QQ 详情 title 经 _song_display_name 取完整
+        # 显示名（含「(伴奏)/(Live)」版本后缀），非空时同样覆盖任务记录）
         if (meta.get("title") or "").strip():
             sname = meta["title"].strip()
 
@@ -1385,7 +1545,7 @@ class TaskManager:
         # 传 sname or "" / artists or ""：语义明确（真正的数据防御在 _mark_failed 入口归一）。
         if not (sname or "").strip():
             self._mark_failed(task_pk, sid, sname or "", artists or "",
-                              pl_id, pl_name, "上游返回值为空，下载失败",
+                              pl_id, pl_name, render(ReasonCode.META_EMPTY_TITLE),
                               account_id=account.id, platform=account.platform)
             return
 
@@ -1393,7 +1553,7 @@ class TaskManager:
         # （三平台均含全部歌手；分隔符不统一：网易云/QQ 用 '/'，酷狗
         # 搜索链路用 '、'，故按 [/、] 拆分），取不到回退 meta.artist
         # （酷狗为 '、' 连接的全部歌手，同样拆第一个），再回退 群星
-        # （QQ 无单曲详情接口时 meta 为空占位，不回退会全落 群星/）
+        # （详情接口取不到歌手时 meta 为空占位，不回退会全落 群星/）
         _source_artists = artists or (meta.get("artist") or "")
         primary_artist = re.split(r"[/、]", _source_artists)[0].strip() \
             if _source_artists.strip() else ""
@@ -1430,6 +1590,8 @@ class TaskManager:
                     )
 
         try:
+            # 阶段 4/4：传输
+            self._cur_stage = "transfer"
             outcome = downloader.download(
                 url=url,
                 sub_dir=primary_artist,
@@ -1444,9 +1606,14 @@ class TaskManager:
             self._consume_abort(task_pk, e.part_path)
             return
         except OSError as e:
-            logger.error("下载 %s - %s 时 [Errno %d]: %s", artists, sname, e.errno or 0, e)
+            # 本地写入/路径/权限/磁盘：终态（D4），本分支原本即不换号，
+            # 此处仅把文案并入统一分类
+            logger.error("下载 %s - %s 时本地写入未完成 [Errno %d]: %s",
+                         artists, sname, e.errno or 0, e)
+            code, detail = classify_transfer(e)
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"下载异常 [Errno {e.errno}]: {e}", account_id=account.id, platform=account.platform)
+                              render(code, detail), account_id=account.id,
+                              platform=account.platform)
             return
 
         path = outcome.path if outcome else None
@@ -1455,12 +1622,20 @@ class TaskManager:
         produced = outcome.produced if outcome else False
 
         if not path:
+            fail_code, reason = _describe_download_failure(downloader, len(tried))
+            if fail_code == ReasonCode.TRANSFER_LOCAL_IO:
+                # D4：本地写入/路径/权限/磁盘问题与账号无关，换号无意义
+                logger.warning("任务 %s 本地写入未完成，不切换账号: %s", task_pk, reason)
+                self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
+                                  reason, account_id=account.id, platform=account.platform)
+                return
             if switch_on_fail:
                 next_acc = self._account_selector.switch_to_next(
                     account.id, prefer_non_vip, fee,
                     platform=account.platform or "netease", exclude=tried)
                 if next_acc and next_acc.id != account.id:
-                    logger.info("账号 %s 下载失败，切换到 %s 重试", account.name, next_acc.name)
+                    logger.info("账号 %s 未完成传输(%s)，切换到 %s 重试",
+                                account.name, fail_code, next_acc.name)
                     self._download_with_account(task_pk, next_acc, sid, sname, artists, pl_id, pl_name,
                                                 level, write_meta, write_lyric, switch_on_fail=True,
                                                 prefer_non_vip=prefer_non_vip, fee=fee, tried=tried,
@@ -1468,8 +1643,7 @@ class TaskManager:
                                                 abort_check=abort_check)
                     return
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"下载失败（重试耗尽）（已尝试 {len(tried)} 个账号）",
-                              account_id=account.id, platform=account.platform)
+                              reason, account_id=account.id, platform=account.platform)
             return
 
         # 写入元数据
@@ -1479,24 +1653,38 @@ class TaskManager:
         # write_meta 单点门控，导致只勾「嵌入歌词」不勾「写入元数据」时歌词
         # 永远进不了文件；且 write_lyric 在落盘阶段从未被引用（它只作用于
         # _fetch_meta_with_retry 的取词门控）。
+        #
+        # D5（0.8.5）：write_tags 内部已吞异常且返回 False，用户此前零感知。
+        # 此处以返回值判定：写不进去时任务仍按成功收尾，但在任务行写提示
+        # （meta.tag_write 不是失败原因，不参与分类与换号）。防御性 try/except
+        # 防未来写入器改动或 mutagen 极端路径抛错，行为与返回 False 一致。
+        tag_hint = ""
         if write_meta or write_lyric:
-            write_tags(
-                path,
-                {
-                    "title": sname,
-                    "artist": artists,
-                    "album": album_name,
-                    "year": year,
-                    "cover_url": cover_url,
-                    "lyric": lyric,
-                    "tlyric": tlyric,
-                    "track_no": meta.get("track_no", 0),
-                    "disc_no": meta.get("disc_no", 0),
-                    "albumartist": meta.get("albumartist", ""),
-                },
-                write_lyric=write_lyric,
-                write_meta=write_meta,
-            )
+            try:
+                ok = write_tags(
+                    path,
+                    {
+                        "title": sname,
+                        "artist": artists,
+                        "album": album_name,
+                        "year": year,
+                        "cover_url": cover_url,
+                        "lyric": lyric,
+                        "tlyric": tlyric,
+                        "track_no": meta.get("track_no", 0),
+                        "disc_no": meta.get("disc_no", 0),
+                        "albumartist": meta.get("albumartist", ""),
+                    },
+                    write_lyric=write_lyric,
+                    write_meta=write_meta,
+                )
+            except Exception:
+                ok = False
+                logger.exception("写入标签时抛出异常（按未写入提示处理）: %s", path)
+            if ok is False:
+                tag_hint = render(ReasonCode.META_TAG_WRITE,
+                                  {"ext": path.suffix or ""})
+                logger.warning("标签未写入，任务仍按成功收尾: %s（%s）", path, tag_hint)
 
         # 标记成功（记录 account_id 用于额度统计）
         # 整段落在一个写事务内：删除竞态终检 → 删失败记录 → upsert → 更新任务行
@@ -1541,6 +1729,10 @@ class TaskManager:
             # 歌单任务原名可能是合并串），仅在不等时写，保持原条件
             task_fields: dict = {"status": "done", "progress": 100,
                                  "account_id": account.id}
+            # B18：标签未写入的提示只落在任务行（成功态附提示），
+            # songs.error_msg 保持空串，避免被当作失败记录
+            if tag_hint:
+                task_fields["error_msg"] = tag_hint
             cur_name = conn.execute("SELECT song_name FROM download_tasks WHERE pk = ?",
                                     (task_pk,)).fetchone()["song_name"]
             if cur_name != sname:
@@ -1643,7 +1835,7 @@ class TaskManager:
             self._clear_abort(pk)
             return False, f"任务当前状态（{task.status}）不可暂停"
         # progress 刻意保留：让用户看到任务停在哪里；
-        # error_msg 清空：原提示（如"小时限额已满，等待恢复后自动继续"）
+        # error_msg 清空：原提示（如「全部账号本小时下载额度已满，等待恢复后自动继续」）
         # 在暂停后已不成立，留着会误导
         with db_conn(write=True) as conn:
             models.update_task(conn, pk, status="paused", error_msg="")
@@ -1737,20 +1929,18 @@ class TaskManager:
         with self._control_lock:
             return self._pause_all
 
-    def has_active_task(self) -> bool:
-        """是否存在未被暂停的在途任务（驱动前端导航栏"下载中/空闲"指示器）
-
-        全部暂停时返回 False —— 否则导航栏会恒显"下载中..."，
-        与用户刚点下的"暂停全部"语义直接冲突
-        """
-        return models.has_runnable_task()
-
     # ------------------------------------------------------------------
     # 状态查询
     # ------------------------------------------------------------------
     def get_active_tasks(self) -> list[dict]:
         # 一次 LEFT JOIN accounts 取账号名（原实现循环内 Account.query.get 是 N+1）
+        # 保留给测试/脚本：路由已改分页（models.query_active_tasks_page）与
+        # 轻量状态（get_task_summary），不再走本方法
         return models.list_active_tasks_with_account()
+
+    def get_task_summary(self) -> tuple[dict, bool, dict | None]:
+        """在途任务聚合（轻量状态接口用）：(counts, has_active, downloading)"""
+        return models.get_active_task_summary()
 
     def refresh_schedule(self) -> None:
         self._refresh_schedule()
