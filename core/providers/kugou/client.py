@@ -136,6 +136,60 @@ _DFID_STALE_CODE = 152
 _dfid_cache: dict[str, str] = {}
 _dfid_lock = threading.Lock()
 
+# dfid 落盘回退（0.8.3）：内存缓存随 Web 重启清空，若此时 /register/dev
+# 上游不可用（出网被拦/风控），全部酷狗请求都会卡在取 dfid 处失败。
+# 上次注册成功的 dfid 落盘保存（api/.kugou_dfid.json，与 gcid 缓存同目录），
+# 注册失败时回退使用；上游判 152 时连落盘值一并废弃。
+# 落盘键：自定义服务用其地址，内置服务固定 __builtin__（内置端口会漂移，
+# 不能拿 base_url 当键）。
+_dfid_disk: dict[str, str] = {}
+_dfid_disk_loaded = False
+_DFID_DISK_BUILTIN = "__builtin__"
+
+
+def _dfid_disk_file() -> "object":
+    """dfid 落盘文件（api/ 目录，与二进制同级）"""
+    return bridge.get_bridge(auto_start=False).bin_dir / ".kugou_dfid.json"
+
+
+def _dfid_disk_key(custom_base_url: str) -> str:
+    """dfid 落盘键：自定义服务用其地址，内置服务固定键"""
+    return custom_base_url or _DFID_DISK_BUILTIN
+
+
+def _load_dfid_disk() -> None:
+    """首次使用时从磁盘加载（调用方须持有 _dfid_lock；进程内只加载一次）"""
+    global _dfid_disk_loaded
+    if _dfid_disk_loaded:
+        return
+    _dfid_disk_loaded = True
+    try:
+        f = _dfid_disk_file()
+        if f.exists():
+            raw = json.loads(f.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    v = str(v or "").strip()
+                    if k and v:
+                        _dfid_disk[str(k)] = v
+    except (OSError, ValueError) as e:
+        # 复位以便下次重试：一次瞬时 IO 错误不应让进程内恒 miss
+        _dfid_disk_loaded = False
+        logger.warning("加载酷狗 dfid 落盘缓存失败（忽略）: %s", e)
+
+
+def _save_dfid_disk() -> None:
+    """把 dfid 落盘映射写回磁盘（调用方须持有 _dfid_lock；写失败仅告警）"""
+    try:
+        f = _dfid_disk_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_dfid_disk, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(f)
+    except OSError as e:
+        logger.warning("保存酷狗 dfid 落盘缓存失败（不影响本次业务）: %s", e)
+
+
 # 模块级歌曲缓存（公开数据，非账号数据，不违反工厂语义）：
 # {album_audio_id: {"hashes": {档位: hash}, "meta": SongMeta, "name": str,
 #                   "artists": str, "album": str, "duration_ms": int, "ts": float}}
@@ -399,34 +453,93 @@ class KuGouClient:
     # ------------------------------------------------------------------
     # dfid 设备指纹管理（接口文档 §4）
     # ------------------------------------------------------------------
+    def _dfid_store_key(self) -> str:
+        """dfid 落盘键（自定义服务用其地址，内置服务固定键）"""
+        return _dfid_disk_key(self._custom_base_url)
+
+    @staticmethod
+    def _dfid_failure_detail(data: dict) -> str:
+        """把 /register/dev 无 dfid 的响应压成摘要（不含 cookie/token）
+
+        本地 kugou-api 在上游失败时仍返回 JSON：网络异常为 {status:0,msg}、
+        业务失败为 status=0 或 error_code 非 0、服务未就绪为 data 空对象，
+        原文案一律是「响应无 dfid」无法区分，故摘出关键字段。
+        """
+        parts = []
+        for k in ("status", "error_code", "errcode"):
+            v = data.get(k)
+            if v not in (None, ""):
+                parts.append(f"{k}={v}")
+        msg = data.get("error_msg")
+        if not msg:
+            msg = data.get("msg")
+        if msg and not isinstance(msg, str):
+            msg = repr(msg)
+        msg = str(msg or "").strip()
+        if msg:
+            parts.append(f"msg={msg[:120]}")
+        parts.append("data=" + ("空" if not data.get("data") else "无dfid"))
+        return ", ".join(parts)
+
     def _register_dfid(self) -> str:
-        """调 /register/dev 注册设备，返回 dfid"""
+        """调 /register/dev 注册设备，返回 dfid；失败抛 RuntimeError（含响应摘要）"""
         url = f"{self.base_url}/register/dev"
         try:
             resp = self.session.get(url, timeout=15)
             data = resp.json()
         except (requests.RequestException, ValueError) as e:
             raise RuntimeError(f"酷狗API设备注册失败: {e}") from e
+        # 返回点单点归一为 dict（与 _request 同款）：合法但非对象的 JSON
+        # 会让下方 data.get 抛 AttributeError
+        if not isinstance(data, dict):
+            logger.warning("/register/dev 返回非对象 JSON: %s", type(data).__name__)
+            data = {}
         dfid = (data.get("data") or {}).get("dfid")
         if not dfid:
-            raise RuntimeError("酷狗API设备注册失败（响应无 dfid）")
+            detail = self._dfid_failure_detail(data)
+            logger.warning("酷狗设备注册无 dfid（HTTP %s）: %s", resp.status_code, detail)
+            raise RuntimeError(f"酷狗API设备注册失败（响应无 dfid: {detail}）")
         return str(dfid)
 
     def _ensure_dfid(self) -> str:
-        """获取 dfid（按 base_url 分桶缓存，miss 时注册）"""
+        """获取 dfid（按 base_url 分桶缓存，miss 时注册）
+
+        注册失败时回退上次注册成功的落盘值（跨 Web 重启存活），并同样写入
+        内存缓存：回退值若已失效，上游返回 152 时经 _invalidate_dfid 连落盘
+        值一并废弃、下次请求重新注册；无落盘值才向上抛出。
+        """
         key = self.base_url
         with _dfid_lock:
             dfid = _dfid_cache.get(key)
             if dfid:
                 return dfid
-            dfid = self._register_dfid()
+            try:
+                dfid = self._register_dfid()
+            except RuntimeError as e:
+                _load_dfid_disk()
+                dfid = _dfid_disk.get(self._dfid_store_key())
+                if not dfid:
+                    raise
+                logger.warning("酷狗设备注册失败，回退上次落盘 dfid: %s", e)
+            else:
+                store_key = self._dfid_store_key()
+                if _dfid_disk.get(store_key) != dfid:
+                    _load_dfid_disk()
+                    _dfid_disk[store_key] = dfid
+                    _save_dfid_disk()
             _dfid_cache[key] = dfid
             return dfid
 
     def _invalidate_dfid(self) -> None:
-        """废弃缓存的 dfid（遇到 152 时调用，下次请求重新注册）"""
+        """废弃缓存的 dfid（遇到 152 时调用，下次请求重新注册）
+
+        落盘值一并清除：被上游判 152 的 dfid 不能再作为注册失败时的回退值。
+        """
         with _dfid_lock:
             _dfid_cache.pop(self.base_url, None)
+            _load_dfid_disk()
+            if _dfid_disk.pop(self._dfid_store_key(), None) is not None:
+                _save_dfid_disk()
 
     def _build_cookie(self) -> str:
         """合并登录 Cookie 与 dfid（服务端对客户端已提供的 dfid 不覆盖）
@@ -752,7 +865,9 @@ class KuGouClient:
 
         Returns:
             UrlInfo 列表，与 song_ids 顺序对齐：
-            [{"url": str|None, "ext": str, "size": int|None, "is_trial": False}]
+            [{"url": str|None, "ext": str, "size": int|None, "is_trial": False,
+              "err": str, "err_kind": str, "err_fatal": bool}]
+              # err_kind 为 reason_code（分类依据），err 仅供日志
         """
         quality = QUALITY_LEVEL.get(level, "128")
         out = []
@@ -769,9 +884,12 @@ class KuGouClient:
         """请求 v5 /song/url 取流（登录态专用，返回真实高音质）
 
         响应为扁平结构（顶层 status/extName/bitRate/fileSize/url[]），
-        归一化为 {"ok", "url", "ext", "size", "bitrate", "err"}。
+        归一化为 {"ok", "url", "ext", "size", "bitrate", "err", "kind"}。
         匿名（仅 dfid）时 status=2 连 128 都拒绝，勿在匿名路径调用。
         bust_cache：CDN 链接带时间戳目录，绕过服务端 2 分钟缓存。
+
+        kind 为统一 reason_code（见 webapp/failure_reasons.ReasonCode）：
+        status≠1=权限拒绝（no_right）/空响应=api_error/无 url=empty_response。
         """
         body = self._request("/song/url",
                              {"hash": hash_, "album_audio_id": sid,
@@ -779,16 +897,21 @@ class KuGouClient:
                              bust_cache=True)
         if not isinstance(body, dict) or not body:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "bitrate": 0, "err": "取流响应异常"}
+                    "bitrate": 0, "err": "取流响应异常",
+                    "kind": "fetch.api_error"}
         if body.get("status") != 1:
             return {"ok": False, "url": None, "ext": "", "size": None,
                     "bitrate": 0,
                     "err": f"取流失败(status={body.get('status')},"
-                           f"error_code={body.get('error_code')})"}
+                           f"error_code={body.get('error_code')})",
+                    "kind": "fetch.no_right",
+                    # 上游业务码（常见 None）：供文案携带码值，缺失时按 R3 说明
+                    "code": body.get("error_code")}
         urls = body.get("url") or []
         if not urls:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "bitrate": 0, "err": "响应无url"}
+                    "bitrate": 0, "err": "响应无url",
+                    "kind": "fetch.empty_response"}
         try:
             size = int(body.get("fileSize") or 0) or None
         except (TypeError, ValueError):
@@ -799,7 +922,7 @@ class KuGouClient:
             bitrate = 0
         return {"ok": True, "url": urls[0],
                 "ext": body.get("extName") or "mp3", "size": size,
-                "bitrate": bitrate, "err": ""}
+                "bitrate": bitrate, "err": "", "kind": ""}
 
     def _request_url_v6(self, hash_: str, sid: str) -> dict:
         """请求 v6 /song/url/new 取流（匿名兜底，固定 128 mp3）
@@ -807,6 +930,9 @@ class KuGouClient:
         响应嵌套 data[0].info（_errno/extname/bitrate/filesize/tracker_url），
         归一化同 _request_url_v5。登录态下该端点对部分 VIP 账号一律
         降级 128（实测任何传参组合均无法拿到高音质），仅作兜底。
+
+        kind：_errno=6（音频不存在，VIP 歌无有效凭证时常见）=no_source；
+        其余非 0=api_error。
         """
         body = self._request("/song/url/new",
                              {"hash": hash_, "album_audio_id": sid},
@@ -814,26 +940,35 @@ class KuGouClient:
         items = body.get("data") or []
         item = items[0] if items else {}
         if item.get("_errno") != 0:
+            errno = item.get("_errno")
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "err": f"取流失败(_errno={item.get('_errno')})"}
+                    "err": f"取流失败(_errno={errno})",
+                    "kind": "fetch.no_source" if errno == 6 else "fetch.api_error",
+                    "code": errno}
         info = item.get("info") or {}
         urls = info.get("tracker_url") or []
         if not urls:
             return {"ok": False, "url": None, "ext": "", "size": None,
-                    "err": "响应无tracker_url"}
+                    "err": "响应无tracker_url", "kind": "fetch.empty_response"}
         try:
             size = int(info.get("filesize") or 0) or None
         except (TypeError, ValueError):
             size = None
         return {"ok": True, "url": urls[0],
-                "ext": info.get("extname") or "mp3", "size": size, "err": ""}
+                "ext": info.get("extname") or "mp3", "size": size,
+                "err": "", "kind": ""}
 
     def _get_one_url(self, sid: str, quality: str) -> dict:
-        # err 字段携带失败诊断（url=None 时非空），供上层区分
-        # 「登录态失效/鉴权失败」与「真无版权」，避免笼统报"无版权或需VIP"
-        def _empty(err: str = "") -> dict:
-            return {"url": None, "ext": "mp3", "size": None,
-                    "is_trial": False, "err": err}
+        # err 字段携带失败诊断（url=None 时非空），供日志区分
+        # 「登录态失效/鉴权失败」与「真无版权」；err_kind 为分类唯一依据
+        def _empty(err: str = "", kind: str = "", code=None) -> dict:
+            item = {"url": None, "ext": "mp3", "size": None,
+                    "is_trial": False, "err": err,
+                    "err_kind": kind, "err_fatal": True}
+            if code is not None:
+                # 上游原始状态码（v6 _errno），供 api_error 文案携带码值
+                item["code"] = code
+            return item
         logged_in = self._is_logged_in()
         # 匿名态高音质档会被服务端强制降级 128（实测任意档位 hash 匿名均返回
         # _errno=0 且 quality/extname 恒为 128/mp3），直接用 128 hash 结果相同
@@ -844,13 +979,13 @@ class KuGouClient:
         chain = _kugou_chain_from(target) if logged_in else ["128"]
         entry = self._ensure_song(sid, need_levels=set(chain) if logged_in else {"128"})
         if not entry:
-            return _empty("元数据或hash获取失败")
+            return _empty("元数据或hash获取失败", "fetch.hash_missing")
         hashes = entry.get("hashes") or {}
 
         if not logged_in:
             hash_ = hashes.get("128")
             if not hash_:
-                return _empty("无可用音质hash")
+                return _empty("无可用音质hash", "fetch.hash_missing")
             item = self._request_url_v6(hash_, sid)
             actual = "128"
         else:
@@ -858,9 +993,9 @@ class KuGouClient:
             # 只尝试 hash 存在的档位；每档失败记 warning 便于排查静默降级
             chain = [q for q in chain if hashes.get(q)]
             if not chain:
-                return _empty("无可用音质hash")
+                return _empty("无可用音质hash", "fetch.hash_missing")
             actual = chain[-1]
-            item = {"ok": False, "err": ""}
+            item = {"ok": False, "err": "", "kind": ""}
             for q in chain:
                 item = self._request_url_v5(hashes[q], sid, q)
                 if item.get("ok"):
@@ -878,7 +1013,8 @@ class KuGouClient:
         if not item.get("ok"):
             # v5 err 含 status/error_code，v6 err 含 _errno（6=音频不存在，
             # VIP 歌无有效登录凭证时常见，即凭证缺 vip_token/vip_type 或 token 失效）
-            return _empty(item.get("err") or "取流失败")
+            return _empty(item.get("err") or "取流失败", item.get("kind") or "",
+                          item.get("code"))
         return {
             "url": item["url"],
             "ext": item.get("ext") or "mp3",
@@ -887,6 +1023,8 @@ class KuGouClient:
             # 实际生效档回填（降级路径 actual 已回写为 "128"）
             "level": _LEVEL_BY_QUALITY.get(actual, "standard"),
             "err": "",
+            "err_kind": "",
+            "err_fatal": True,
         }
 
     # ------------------------------------------------------------------

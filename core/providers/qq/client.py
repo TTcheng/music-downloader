@@ -73,6 +73,61 @@ _LEVEL_BY_QUALITY = {
 # get_song_urls 结果码（UrlinfoItem.result）
 _URL_RESULT_OK = 0          # 成功
 # 104003=无权限 104004=VKey 获取失败 104013=播放设备受限（均视为取链失败）
+_URL_RESULT_ERR_TEXT = {
+    104003: "无权限（账号权益不足）",
+    104004: "VKey 获取失败（登录态异常）",
+    104013: "播放设备受限",
+}
+
+
+def _url_err_text(code: int) -> str:
+    """结果码 -> 面向用户的取链失败原因（成功返回空串）
+
+    非 0 码由上层（task_manager）拼成「取流失败[...]」，用于区分
+    「无权限」「登录态异常」「设备受限」与「真无音源」——此前非 0 码
+    被丢弃，QQ 非会员下 VIP 歌只能提示笼统的「无可用音源」。
+
+    0.8.5 起该文案仅用于日志与向后兼容，分类改读 ``err_kind``。
+    """
+    if code == _URL_RESULT_OK:
+        return ""
+    return _URL_RESULT_ERR_TEXT.get(code, f"取链失败(result={code})")
+
+
+# result 码 -> 统一失败原因码（取值同 webapp/failure_reasons.ReasonCode；
+# core 不反向依赖 webapp，此处写字面量，两侧一致性由 test_failure_reasons 断言）
+_URL_RESULT_KIND = {
+    104003: "fetch.no_right",
+    104004: "fetch.vkey",
+    104013: "fetch.device_limit",
+}
+# 终止降档的 result 码：无权限时降档同样拿不到链；104004（VKey）/104013
+# （设备受限）及未收录码属「本次档位/凭证问题」，继续降档仍有意义
+_URL_RESULT_FATAL = {104003}
+
+
+def _url_err_kind(code: int) -> str:
+    """结果码 -> reason_code（成功或 result=0 时由调用方另行判定）"""
+    return _URL_RESULT_KIND.get(code, "fetch.upstream_code")
+
+
+def _pay_hint(pay) -> str:
+    """曲目 pay 对象 -> 需单独购买判定提示；非付费曲目返回 ""（不判付费）
+
+    取流接口对「需单独购买」与「VIP 权益不足」同样返回 104003，区分信号
+    只在元数据 pay：price_track / price_album 为售价（单位：分）。
+    仅按售价判定，pay 缺失或全 0 一律不改判（防把下架/无版权误判成付费）。
+    """
+    if not isinstance(pay, dict):
+        return ""
+    track = _safe_int(pay.get("price_track"))
+    album = _safe_int(pay.get("price_album"))
+    if track > 0:
+        return f"单曲售价 {track / 100:.2f} 元"
+    if album > 0:
+        return f"数字专辑售价 {album / 100:.2f} 元"
+    return ""
+
 
 # 搜索类型（SearchType IntEnum）：0=歌曲 2=专辑
 _SEARCH_TYPE_SONG = 0
@@ -144,6 +199,49 @@ def _first_singer(singer) -> str:
     return ""
 
 
+_HTML_TAG = re.compile(r"<[^>]*>")
+
+
+# 版本后缀**仅接受括号类**起始分隔形态。803 条上游样本中带版本后缀的
+# 228 条全部为括号类；「-」「–」「—」「/」形态实测 0 例，保留它们只会让
+# 「舍得 - 李克勤」这类非版本文本被误采纳。上游若出现新形态，由
+# .workbuddy/probes/probe_qq_title_forms.py 回归发现后再加回。
+_VERSION_SEPS = ("(", "（", "[", "【", "〔")
+
+
+def _song_display_name(raw: dict) -> str:
+    """取 QQ 歌曲的完整显示名（含版本后缀）
+
+    QQ 同一首歌的不同版本（伴奏 / 和声伴奏 / 1.1x DJ / Live / 粤语）在
+    songInfo 与 query_song 里共享同一个 name（纯歌名），版本后缀只出现在
+    title（实测：name=舍得，title=舍得 (伴奏)）。优先取 name 会把多个版本
+    归一成同名，导致任务记录同名、落盘同路径被"已存在跳过"误判为成功。
+
+    取值规则（保守，不发明上游没给的文本）：
+    - title 为空 → name
+    - name 为空 → title
+    - 二者相等 → name
+    - title = name + 后缀，且后缀以 _VERSION_SEPS 中任一字符开头 → title
+    - 其余（title 变短、无包含关系、后缀形态不认识）→ name，并记 WARNING
+      （WARNING 而非 debug：留可观测证据，便于上游改格式后第一时间发现）
+
+    name / title 均先去 <em> 等标签：search_songs 未传 highlight，上游若改
+    默认值就可能带回高亮标签（803 样本当前 0 例，属防御性处理）。
+    """
+    name = _HTML_TAG.sub("", str(raw.get("name") or "")).strip()
+    title = _HTML_TAG.sub("", str(raw.get("title") or "")).strip()
+    if not title:
+        return name
+    if not name or title == name:
+        return name or title
+    if title.startswith(name):
+        rest = title[len(name):].strip()
+        if rest.startswith(_VERSION_SEPS):
+            return title
+    logger.warning("QQ title 形态未识别，回退 name: %r / %r", name, title)
+    return name
+
+
 def _year_from_date(date_str) -> str:
     """'2003-07-31' → '2003'（无有效日期返回空串）"""
     m = re.match(r"(\d{4})", str(date_str or ""))
@@ -167,6 +265,9 @@ class QqClient:
         self._bridge = bridge.get_bridge()
         self._custom_base_url = custom_base_url.rstrip("/") if custom_base_url else ""
         self._euin = ""  # 网页 Cookie 自带的加密 uin，取昵称用（set_cookie 更新）
+        # 曲目付费属性缓存（mid -> pay 对象；{} 表示已查过但无 pay）：
+        # 仅 104003 失败曲需要，音质降档链上同曲第二次判定不再发请求
+        self._pay_cache: dict[str, dict] = {}
         self.session = requests.Session()
         # 显式关闭代理环境变量读取，避免本机 API 请求走代理
         self.session.trust_env = False
@@ -332,8 +433,9 @@ class QqClient:
               （/user/{euin}/homepage），失败返回空串（账号页保留存量昵称）
             - ok=False: msg 携带原因（未提供凭证 / cookie 无效 / 限流 /
               服务异常）
-            - vip_type: 0=非会员，>0=会员（映射 identity.level 或
-              svip/star/ystar 标志）
+            - vip_type: 0=非会员，>0=会员（会员时回填 identity.level，
+              等级不可用时为 1）。资格判定以权益标志位/到期时间为准，
+              identity.level 过期后仍保留，不能单独作为会员依据
             - vip_expire_ts: 会员到期秒级时间戳，0=非会员或无到期信息
               （userinfo.expire 优先，缺失时解析 identity.*_end 兜底，
               自动兼容秒/毫秒）
@@ -383,29 +485,10 @@ class QqClient:
             return err
 
         result = data.get("data") or {}
-        # 会员等级：identity.level 优先（实际绿钻等级），缺失时按标志位映射
-        identity = result.get("identity") or {}
-        try:
-            vip_level = int(identity.get("level") or 0)
-        except (TypeError, ValueError):
-            vip_level = 0
-        if vip_level <= 0:
-            has_flag = any(
-                _safe_int(result.get(k)) > 0 for k in ("svip", "star", "ystar", "huge_vip")
-            )
-            vip_level = 1 if has_flag else 0
-        # 到期时间：userinfo.expire（秒/毫秒自适应）优先；缺失时解析
-        # identity.*_end（北京时间字符串）兜底，取各档会员最晚到期
-        userinfo = result.get("userinfo") or {}
-        expire_ts = _safe_int(userinfo.get("expire"))
-        if expire_ts > 10**12:      # 毫秒
-            expire_ts //= 1000
-        elif expire_ts <= 10**9:    # 无效/过早时间戳视为无到期信息
-            expire_ts = 0
-        if expire_ts <= 0:
-            expire_ts = _expire_from_identity(identity)
-        if vip_level <= 0:
-            expire_ts = 0
+        # 会员资格判定见 _resolve_vip_status：以权益标志位与到期时间为准。
+        # identity.level（绿钻等级）会员过期后仍保留，只用于展示等级，
+        # 不能单独作为会员依据（过期账号实测仍为 Lv.6）。
+        vip_level, expire_ts = _resolve_vip_status(result)
 
         if vip_level <= 0:
             # vip_info 对无效凭证也返回 200 全 0，用登录态敏感接口复判
@@ -568,8 +651,10 @@ class QqClient:
                 continue
             out.append({
                 "id": s.get("mid"),
-                # title 含 <em> 高亮标记，优先取 name
-                "name": s.get("name") or s.get("title") or "",
+                # 取完整显示名（含「(伴奏)/(Live)」等版本后缀）：版本后缀只在
+                # title，优先取 name 会把同一首歌的多版本归一成同名（→ 同名
+                # 落盘被"已存在跳过"误判为成功），规则见 _song_display_name
+                "name": _song_display_name(s),
                 "artists": _singers_text(s.get("singer")),
                 "album": ((s.get("album") or {}).get("name") or "")
                 if isinstance(s.get("album"), dict) else "",
@@ -660,7 +745,7 @@ class QqClient:
             for s in songs:
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
@@ -684,7 +769,12 @@ class QqClient:
         Returns:
             UrlInfo 列表，与 songmids 顺序对齐：
             [{"url": str|None, "ext": str, "size": None, "is_trial": False,
-              "level": str}]   # level 为实际生效档（内部降级 128 时为 standard）
+              "level": str, "err": str, "err_kind": str, "err_fatal": bool,
+              "code": int|None, "pay_hint": str}]
+              # level 为实际生效档（内部降级 128 时为 standard）；
+              # err 为接口/鉴权级失败原因（日志用）；
+              # err_kind 为 reason_code（分类依据），err_fatal 决定是否终止降档；
+              # code 为上游 result 码；pay_hint 为需单独购买时的价格说明（可选）
         """
         quality = QUALITY_LEVEL.get(level, 12)
         play_url = self._fetch_play_url(songmids, quality)
@@ -717,8 +807,63 @@ class QqClient:
                 "size": None,
                 "is_trial": False,
                 "level": item_level,
+                # 失败原因（非空=接口/鉴权级失败，空串=无可用音源），
+                # 供 task_manager 日志留痕
+                "err": item.get("err") or "",
+                # 结构化诊断（0.8.5）：err_kind 是分类唯一依据；
+                # err_fatal=False 表示该诊断不终止音质降档（缺省 True）
+                "err_kind": item.get("err_kind") or "",
+                "err_fatal": item.get("err_fatal", True),
+                # 上游 result 码：文案需携带具体码值（如 104003）
+                "code": item.get("code"),
             })
+
+        # 付费单曲细化：取流响应只有 mid/filename/purl/vkey/ekey/result，
+        # 「需单独购买」与「VIP 权益不足」同为 104003，只能借曲目元数据的
+        # pay 区分（price_track/price_album>0 = 需单独购买）。仅对 104003
+        # 失败项补查，成功曲目零额外请求；同批合并为一次 query_song。
+        pending = [str(m) for m, o in zip(songmids, out)
+                   if o.get("err_kind") == "fetch.no_right"]
+        if pending:
+            pays = self._fetch_pay_map(pending)
+            for m, o in zip(songmids, out):
+                if o.get("err_kind") != "fetch.no_right":
+                    continue
+                hint = _pay_hint(pays.get(str(m)))
+                if hint:
+                    # 需单独购买：会员权益不覆盖，换号同样拿不到 → 终态
+                    o["err_kind"] = "fetch.paid_only"
+                    o["err_fatal"] = True
+                    o["pay_hint"] = hint
         return out
+
+    def _fetch_pay_map(self, songmids: list[str]) -> dict:
+        """批量取曲目 pay 对象（/song/query_song），返回 {mid: pay}
+
+        仅在「104003 且未取到直链」时调用，用于区分「需单独购买」与
+        「VIP 权益不足」。查询失败只记日志并返回已取到的部分（调用方据此
+        不改判），不得影响主流程。结果进实例缓存，避免降档链重复查询。
+        """
+        todo = [str(m) for m in songmids if str(m) not in self._pay_cache]
+        for i in range(0, len(todo), _DETAIL_BATCH_SIZE):
+            batch = todo[i:i + _DETAIL_BATCH_SIZE]
+            try:
+                result = self._request("/song/query_song", body={
+                    "query_info": [{"mid": m} for m in batch],
+                }, timeout=10)
+            except Exception as e:      # 连接失败时 _request 抛 RuntimeError
+                logger.warning("QQ 曲目付费属性查询失败（忽略，按原诊断处理）: %s", e)
+                continue
+            for t in (result.get("tracks") or []):
+                if not isinstance(t, dict):
+                    continue
+                mid = str(t.get("mid") or "")
+                if not mid:
+                    continue
+                pay = t.get("pay")
+                self._pay_cache[mid] = pay if isinstance(pay, dict) else {}
+        return {str(m): self._pay_cache[str(m)] for m in songmids
+                if str(m) in self._pay_cache}
 
     def _get_cdn_base(self) -> str:
         """取 CDN 域名（/song/get_cdn_dispatch，公开接口服务端缓存 60s）
@@ -730,7 +875,7 @@ class QqClient:
         return sip[0] if sip else "http://aqqmusic.tc.qq.com/"
 
     def _fetch_play_url(self, songmids: list[str], quality: int) -> dict:
-        """批量取播放链接，返回 {mid: {url, error}}
+        """批量取播放链接，返回 {mid: {url, err, err_kind, err_fatal}}
 
         result=0 且 purl 非空视为成功；其余（104003 无权限/104004 vkey
         失败/104013 设备受限/purl 空）视为取链失败，url=None。
@@ -749,8 +894,27 @@ class QqClient:
         for it in items:
             mid = str(it.get("mid") or "")
             purl = it.get("purl") or ""
-            ok = _safe_int(it.get("result")) == _URL_RESULT_OK and purl
-            out[mid] = {"url": (cdn + purl) if ok else None}
+            code = _safe_int(it.get("result"))
+            ok = code == _URL_RESULT_OK and purl
+            if ok:
+                err, kind, fatal = "", "", False
+            elif code == _URL_RESULT_OK:
+                # result=0 但 purl 为空：真无可用链接（非接口/鉴权失败），
+                # 该档无链不终止降档
+                err, kind, fatal = "", "fetch.no_url", False
+            else:
+                # 非 0 码携带具体原因：err 供日志，err_kind 供分类
+                err = _url_err_text(code)
+                kind = _url_err_kind(code)
+                fatal = code in _URL_RESULT_FATAL
+            out[mid] = {
+                "url": (cdn + purl) if ok else None,
+                "err": err,
+                "err_kind": kind,
+                "err_fatal": fatal,
+                # result 码随条目带出：文案需显示具体码值（如 104003）
+                "code": code,
+            }
         return out
 
     def get_song_detail(self, songmids: list[str]) -> list[dict]:
@@ -779,7 +943,7 @@ class QqClient:
             item = mapping.get(str(mid)) or {}
             album = item.get("album") or {}
             out.append({
-                "title": item.get("name") or item.get("title") or "",
+                "title": _song_display_name(item),
                 "artist": _singers_text(item.get("singer")),
                 "album": (album.get("name") or "") if isinstance(album, dict) else "",
                 "year": _year_from_date(item.get("time_public")),
@@ -969,7 +1133,7 @@ class QqClient:
                     break
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
@@ -1007,7 +1171,7 @@ class QqClient:
                     break
                 tracks.append({
                     "id": s.get("mid"),
-                    "name": s.get("name") or s.get("title") or "",
+                    "name": _song_display_name(s),
                     "artists": _singers_text(s.get("singer")),
                     "fee": 1 if ((s.get("pay") or {}).get("pay_play")) == 1 else 0,
                 })
@@ -1079,6 +1243,54 @@ _IDENTITY_END_FIELDS = (
     ("cp_lover_flag", "cp_lover_end"),
     ("eight", "eight_end"),
 )
+
+
+_VIP_EQUITY_TOP_FIELDS = ("svip", "star", "ystar", "huge_vip")
+_VIP_EQUITY_IDENTITY_FIELDS = ("vip", "huge_vip", "star", "twelve")
+
+
+def _resolve_vip_status(result: dict, now_ts: int | None = None) -> tuple[int, int]:
+    """由 /user/get_vip_info 的 data 块判定会员资格，返回 (vip_type, expire_ts)
+
+    资格判据（任一成立即会员）：
+      1. 到期时间未过：userinfo.expire 优先，缺失时按 identity.*_end 兜底
+      2. 无到期信息但存在会员权益标志位（顶层 svip/star/ystar/huge_vip，
+         或 identity 的 vip/huge_vip/star/twelve——identity.vip 为绿钻在会
+         标志，过期后归零，故可作为无到期信息时的资格依据）
+
+    identity.level 是绿钻成长等级，会员过期后仍保留（实测过期账号仍为 6），
+    不能单独作为资格依据。identity 的 group_vip_flag / cp_lover_flag /
+    eight 语义不明确且可能非会员权益，不参与标志位判定（其到期时间仍由
+    _expire_from_identity 覆盖）。
+
+    Returns:
+        (vip_type, expire_ts)：vip_type 0=非会员、>0=会员（优先回填等级，
+        等级不可用时为 1）；expire_ts 为到期秒级时间戳，非会员恒为 0。
+    """
+    identity = result.get("identity") or {}
+    userinfo = result.get("userinfo") or {}
+    level = _safe_int(identity.get("level"))
+    expire_ts = _safe_int(userinfo.get("expire"))
+    if expire_ts > 10**12:      # 毫秒
+        expire_ts //= 1000
+    elif expire_ts <= 10**9:    # 无效/过早时间戳视为无到期信息
+        expire_ts = 0
+    if expire_ts <= 0:
+        expire_ts = _expire_from_identity(identity)
+    positive = [k for k in _VIP_EQUITY_TOP_FIELDS if _safe_int(result.get(k)) > 0]
+    positive += [k for k in _VIP_EQUITY_IDENTITY_FIELDS if _safe_int(identity.get(k)) > 0]
+    has_equity = bool(positive)
+    now = int(time.time()) if now_ts is None else int(now_ts)
+    active = (expire_ts > now) if expire_ts > 0 else has_equity
+    if not active:
+        if level > 0:
+            logger.warning(
+                "QQ 会员资格判定为失效（疑似已过期）：等级残留 Lv.%d、"
+                "命中权益标志=%s、到期信息=0 或已过",
+                level, positive or "无",
+            )
+        return 0, 0
+    return (level if level > 0 else 1), expire_ts
 
 
 def _expire_from_identity(identity: dict) -> int:

@@ -12,8 +12,13 @@
 - POST   /api/sync-all            同步所有已启用歌单
 - GET    /api/songs               分页查询下载历史
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 删文件并级联删除所有关联记录）
+- POST   /api/songs/batch-delete  批量删除选中的下载历史记录
+- POST   /api/songs/redownload    批量重新下载选中的下载历史记录
+- GET    /api/accounts/<aid>/playlists 获取指定账号的全部歌单（自建 + 收藏，本地分页）
+- GET    /api/discover/album-songs 获取专辑内歌曲列表（展示用）
 - POST   /api/retry               重试失败歌曲（支持单首/全部，可带 platform 限定平台）
-- GET    /api/tasks               获取当前活跃任务进度
+- GET    /api/tasks               分页获取在途任务（?page&per_page&status，默认 50/页，上限 200）
+- GET    /api/tasks/status        轻量在途状态（全站轮询专用：counts/has_active/paused_all/downloading）
 - POST   /api/tasks/<pk>/pause    暂停指定下载任务（保留 .part 断点）
 - POST   /api/tasks/<pk>/resume   继续指定下载任务（断点续传）
 - DELETE /api/tasks/<pk>          删除指定下载任务（中止传输并清理临时文件）
@@ -48,6 +53,7 @@ from flask import Blueprint, current_app, jsonify, request, Response, session
 
 from auth import current_user
 import models
+from task_manager import SyncBusyError
 from models import (
     ACTIVE_TASK_STATUSES,
     PLATFORMS,
@@ -369,7 +375,8 @@ def add_playlist():
         {"source": "3778678" 或 "https://music.163.com/playlist?id=xxx" 或榜单ID,
          "type": "official" 或 "user",
          "limit": 100,
-         "platform": "netease" / "qq" / "kugou"}
+         "platform": "netease" / "qq" / "kugou",
+         "account_id": 可选，添加该歌单所用账号 ID（收藏歌单弹窗传入）}
     """
     data = _json_body()
     source = (data.get("source") or "").strip()
@@ -381,6 +388,17 @@ def add_playlist():
     # 前端 innerHTML 输出，脏值既有 XSS 面、也会污染复合主键维度
     if platform not in PLATFORMS:
         return jsonify({"code": 1, "msg": f"不支持的平台: {platform}，可选: {PLATFORM_NAMES}"}), 400
+
+    # 可选账号绑定：未传时写空值（原「添加歌单」弹窗没有账号选择，
+    # 不替用户隐式绑定，QQ / 酷狗既有歌单的同步行为保持不变）
+    aid = _safe_int(data.get("account_id"), 0, lo=0)
+    add_account = None
+    if aid:
+        add_account = get_account(aid)
+        if not add_account:
+            return jsonify({"code": 1, "msg": "账号不存在"})
+        if (add_account.platform or "netease") != platform:
+            return jsonify({"code": 1, "msg": "账号与歌单平台不一致"}), 400
 
     if not source:
         return jsonify({"code": 1, "msg": "请输入歌单 ID 或链接"})
@@ -414,7 +432,10 @@ def add_playlist():
 
     # 拉取歌单信息确认有效
     try:
-        client = _get_client(platform)
+        # 传了 account_id 用该账号 Cookie 拉详情（私密歌单仅账号可见）；
+        # 未传维持原「添加歌单」弹窗行为（平台默认账号）
+        client = (_create_client(cookie=add_account.cookie, platform=platform)
+                  if add_account else _get_client(platform))
         detail = client.get_playlist_detail(pid, limit=1)
         if not detail:
             # QQ 榜单（pid<10000，判据来源 qq/client.py get_playlist_detail
@@ -452,6 +473,7 @@ def add_playlist():
         enabled=True,
         limit_count=limit,
         track_count=track_count,
+        account_id=add_account.id if add_account else None,
     )
     models.create_playlist(pl)
     logger.info("添加歌单: %s (id=%s)", name, pid)
@@ -519,12 +541,20 @@ def sync_playlist(pid: int):
     if not pl:
         return jsonify({"code": 1, "msg": "歌单不存在"})
     tm = _get_task_manager()
+    errors: list = []
     # 兜底为业务错误码：上游/解析层意外异常时前端能正常提示，而不是弹 HTML 报错页
     try:
-        count = tm.sync_playlist(pid)
+        count = tm.sync_playlist(pid, errors=errors)
+    except SyncBusyError:
+        # 互斥拒绝：前端按「稍后再试」提示，不再叠加第二个并发同步
+        return jsonify({"code": 1, "msg": "该歌单正在同步中，请稍后再试"})
     except Exception as e:
         logger.exception("同步歌单 %s 失败: %s", pid, e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
+    if errors:
+        # 上游无响应/歌单不存在：不得再报「已加入 0 首新歌」的成功
+        name, reason = errors[0]
+        return jsonify({"code": 1, "msg": f"歌单「{name}」同步失败：{reason}"})
     return jsonify({"code": 0, "msg": f"已加入 {count} 首新歌到下载队列"})
 
 
@@ -532,11 +562,22 @@ def sync_playlist(pid: int):
 def sync_all():
     """同步所有已启用的歌单"""
     tm = _get_task_manager()
+    errors: list = []
+    skipped_busy: list = []
     try:
-        count = tm.sync_all()
+        count = tm.sync_all(errors=errors, skipped_busy=skipped_busy)
     except Exception as e:
         logger.exception("同步全部歌单失败: %s", e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
+    if errors or skipped_busy:
+        # 部分失败仍按 code 1 返回，但保留已入队数量，避免把部分成功报成完全失败
+        parts = [f"已加入 {count} 首新歌"]
+        if errors:
+            names = "、".join(name for name, _reason in errors)
+            parts.append(f"{len(errors)} 个歌单失败：{names}")
+        if skipped_busy:
+            parts.append(f"{len(skipped_busy)} 个歌单正在同步中已跳过：{'、'.join(skipped_busy)}")
+        return jsonify({"code": 1, "msg": "；".join(parts)})
     return jsonify({"code": 0, "msg": f"已加入 {count} 首新歌到下载队列"})
 
 
@@ -556,7 +597,8 @@ def get_songs():
         status (可选: success/failed/skipped)
         keyword (可选: 搜索歌名/歌手)
     """
-    page = _safe_int(request.args.get("page", 1), 1, lo=1)
+    # page 上限同 /api/tasks：offset 超 int64 会让 sqlite3 抛 OverflowError
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
     per_page = _safe_int(request.args.get("per_page", 20), 20, lo=1, hi=500)
     status = request.args.get("status", "")
     keyword = request.args.get("keyword", "").strip()
@@ -641,26 +683,14 @@ def delete_all_failed_songs():
     })
 
 
-@api_bp.route("/songs/<int:pk>", methods=["DELETE"])
-def delete_song(pk: int):
-    """删除下载记录（按 download_tasks.pk 删除）
+def _delete_song_record(pk: int, delete_file: bool) -> tuple[bool, str]:
+    """删除单条下载记录，返回 (是否成功, 提示文案)
 
-    可选 query 参数：
-        delete_file=1  同时删除本地音乐文件，并级联删除该歌曲在所有歌单的关联记录
-
-    行为说明：
-    - 仅删记录：删除该条 download_tasks 记录；若该歌曲 (song_id, platform)
-      没有其他 done 任务引用，则一并删除 songs 表记录，使重新下载不再被
-      "已下载"去重拦截；
-    - delete_file=1：先删本地文件，再级联删除同 (song_id, platform) 的所有
-      download_tasks 记录（done/failed/skipped）及 songs 表记录；
-      文件删除失败则整体中断，数据库不动。
-    - 两种模式均要求该歌曲无未结束任务（pending/downloading/paused），避免与
-      下载中的 worker 竞态（任务行/Song 行被删后 worker 状态更新落空）。
+    逻辑与原 delete_song 完全一致：在途任务前置阻断 → 可选删文件 → 级联/单条删除
     """
     task = models.get_task(pk)
     if not task:
-        return jsonify({"code": 1, "msg": "记录不存在"})
+        return False, "记录不存在"
 
     # 前置阻断：该歌曲存在未结束的任务（含本记录自身）时禁止删除，
     # 两种模式共用——级联删除会删掉进行中的任务行，仅删记录则本行
@@ -670,10 +700,8 @@ def delete_song(pk: int):
         # 按实际状态区分提示：paused 任务并非"正在下载"，
         # 笼统说"正在下载中"会让用户困惑该去哪里处理
         if active.status == "paused":
-            return jsonify({"code": 1, "msg": "该歌曲存在已暂停的下载任务，请先在「下载任务」中继续或删除后再删除记录"})
-        return jsonify({"code": 1, "msg": "该歌曲正在下载中，请等待完成后再删除"})
-
-    delete_file = request.args.get("delete_file") in ("1", "true", "True")
+            return False, "该歌曲存在已暂停的下载任务，请先在「下载任务」中继续或删除后再删除记录"
+        return False, "该歌曲正在下载中，请等待完成后再删除"
 
     song = get_song(task.song_id, task.platform)
 
@@ -686,7 +714,7 @@ def delete_song(pk: int):
         else:
             ok, err = _delete_song_file(song.file_path)
             if err:
-                return jsonify({"code": 1, "msg": f"删除音乐文件失败：{err}，记录未删除"})
+                return False, f"删除音乐文件失败：{err}，记录未删除"
             file_msg = "和音乐文件" if ok else "（音乐文件已不存在）"
 
         # 级联删除：该歌曲在所有歌单的关联任务记录 + songs 表记录（同一事务）
@@ -698,7 +726,7 @@ def delete_song(pk: int):
 
         logger.info("级联删除下载记录: pk=%s %s - %s (song_id=%s, platform=%s, 共%d条, 删文件=%s)",
                     pk, *log_ctx, deleted_rows, delete_file)
-        return jsonify({"code": 0, "msg": f"已删除 {deleted_rows} 条关联记录{file_msg}"})
+        return True, f"已删除 {deleted_rows} 条关联记录{file_msg}"
 
     # ---- 仅删除记录：单条删除 ----
 
@@ -725,7 +753,219 @@ def delete_song(pk: int):
 
     logger.info("删除下载记录: pk=%s %s - %s (song_id=%s, platform=%s)",
                 pk, *log_ctx)
-    return jsonify({"code": 0, "msg": "已删除"})
+    return True, "已删除"
+
+
+@api_bp.route("/songs/<int:pk>", methods=["DELETE"])
+def delete_song(pk: int):
+    """删除下载记录（按 download_tasks.pk 删除）
+
+    可选 query 参数：
+        delete_file=1  同时删除本地音乐文件，并级联删除该歌曲在所有歌单的关联记录
+
+    行为说明：
+    - 仅删记录：删除该条 download_tasks 记录；若该歌曲 (song_id, platform)
+      没有其他 done 任务引用，则一并删除 songs 表记录，使重新下载不再被
+      "已下载"去重拦截；
+    - delete_file=1：先删本地文件，再级联删除同 (song_id, platform) 的所有
+      download_tasks 记录（done/failed/skipped）及 songs 表记录；
+      文件删除失败则整体中断，数据库不动。
+    - 两种模式均要求该歌曲无未结束任务（pending/downloading/paused），避免与
+      下载中的 worker 竞态（任务行/Song 行被删后 worker 状态更新落空）。
+    """
+    delete_file = request.args.get("delete_file") in ("1", "true", "True")
+    ok, msg = _delete_song_record(pk, delete_file)
+    return jsonify({"code": 0 if ok else 1, "msg": msg})
+
+
+# 批量操作单次请求的 pk 上限：与 /api/songs 的 per_page 上限（500）一致
+_BATCH_PKS_MAX = 500
+# 失败明细回报条数上限（仅用于前端提示，不改变统计值）
+_BATCH_DETAIL_MAX = 20
+
+
+def _normalize_pks(raw) -> tuple[list[int] | None, str, int]:
+    """归一批量操作的 pks 参数（整型归一 + 去重保序 + 上限截断）
+
+    Returns:
+        (pks, err_msg, http_status)。pks 非 None 表示校验通过；
+        err_msg 非空时按 http_status 返回（非数组 400，空选择 200+code 1）
+    """
+    if not isinstance(raw, list):
+        return None, "pks 必须为数组", 400
+    out: list[int] = []
+    seen: set[int] = set()
+    for p in raw:
+        n = _safe_int(p, 0)
+        if n <= 0 or n in seen:
+            continue
+        seen.add(n)
+        out.append(n)
+    if not out:
+        return None, "未选择任何记录", 200
+    if len(out) > _BATCH_PKS_MAX:
+        logger.warning("批量操作超过上限 %d 条，已截断（原 %d 条）",
+                       _BATCH_PKS_MAX, len(out))
+        out = out[:_BATCH_PKS_MAX]
+    return out, "", 200
+
+
+def _load_task_song_map(pks: list[int]) -> dict[int, tuple[str, str]]:
+    """一次读连接批量取 pk → (song_id, platform)（不存在的 pk 不在结果中）"""
+    ph = ", ".join("?" * len(pks))
+    with db_conn() as conn:
+        rows = conn.execute(
+            f"SELECT pk, song_id, platform FROM download_tasks WHERE pk IN ({ph})",
+            pks,
+        ).fetchall()
+    return {r["pk"]: (r["song_id"], r["platform"] or "netease") for r in rows}
+
+
+@api_bp.route("/songs/batch-delete", methods=["POST"])
+def batch_delete_songs():
+    """批量删除选中的下载历史记录
+
+    请求体：{"pks": [1,2,3], "delete_file": false}
+    返回：{"code":0, "msg": "...", "data": {"deleted": N, "failed": M, "details": [...]}}
+    """
+    data = _json_body()
+    pks, err, status = _normalize_pks(data.get("pks"))
+    if pks is None:
+        return jsonify({"code": 1, "msg": err}), status
+
+    delete_file = bool(data.get("delete_file"))
+
+    # delete_file=true 时删文件分支会级联删除该歌的全部任务行，
+    # 同歌的后续 pk 必然返回「记录不存在」⇒ 先按 (song_id, platform) 去重，
+    # 每首歌只调用一次，避免把正常级联计为失败
+    targets = pks
+    if delete_file:
+        song_map = _load_task_song_map(pks)
+        seen_songs: set[tuple[str, str]] = set()
+        targets = []
+        for pk in pks:
+            key = song_map.get(pk)
+            if key is None:
+                # 记录本就不存在：交给单条删除如实计为失败
+                targets.append(pk)
+                continue
+            if key in seen_songs:
+                continue
+            seen_songs.add(key)
+            targets.append(pk)
+
+    deleted = 0
+    failed = 0
+    details: list[dict] = []
+    for pk in targets:
+        ok, msg = _delete_song_record(pk, delete_file)
+        if ok:
+            deleted += 1
+        else:
+            failed += 1
+            if len(details) < _BATCH_DETAIL_MAX:
+                details.append({"pk": pk, "msg": msg})
+
+    logger.info("批量删除下载记录: 请求 %d 条（去重后 %d），成功 %d，失败 %d，删文件=%s",
+                len(pks), len(targets), deleted, failed, delete_file)
+    # 部分失败仍返回 code:0：前端 api() 对 code≠0 抛错，提示文案以 data.failed 为准
+    # 删文件分支的 deleted 是「去重后的歌曲数」（每首歌只级联删一次），
+    # 文案用歌曲口径，避免与弹窗的「已选中 N 条记录」对不上
+    if delete_file:
+        msg = f"成功删除{deleted} 首歌曲的记录，失败{failed} 条"
+    else:
+        msg = f"成功删除{deleted} 条记录，失败{failed} 条"
+    return jsonify({
+        "code": 0,
+        "msg": msg,
+        "data": {"deleted": deleted, "failed": failed, "details": details},
+    })
+
+
+@api_bp.route("/songs/redownload", methods=["POST"])
+def redownload_songs():
+    """批量重新下载选中的下载历史记录
+
+    请求体：{"pks": [1,2,3], "delete_file": false}
+    返回：{"code":0, "msg": "...", "data": {"enqueued": N, "skipped_active": M,
+                                          "missing": K, "file_failed": J, "file_details": [...]}}
+    """
+    data = _json_body()
+    pks, err, status = _normalize_pks(data.get("pks"))
+    if pks is None:
+        return jsonify({"code": 1, "msg": err}), status
+
+    delete_file = bool(data.get("delete_file"))
+
+    # delete_file=true 时只删文件、不删行（行由 redownload 删除并重新入队）：
+    # 单次请求完成，不走「先 batch-delete 再 redownload」两步——前者的删文件
+    # 分支会级联删除任务行，后一步将找不到任何记录
+    file_failed = 0
+    file_details: list[dict] = []
+    # 删文件前预检拦下的记录数（存在在途任务，文件不删、也不入队）
+    pre_skipped = 0
+    targets = pks
+    if delete_file:
+        targets = []
+        for pk in pks:
+            task = models.get_task(pk)
+            if not task:
+                # 记录不存在：留给 redownload 计入 missing
+                targets.append(pk)
+                continue
+            # 预检在途任务：该歌存在未结束任务时 redownload 必然跳过它，若仍先删
+            # 文件就会落得「文件已删、记录仍在、没有重下任务」的数据损失。
+            # 残留窗口：预检与 redownload 锁内复检之间若有新任务入队，redownload
+            # 仍会跳过该歌，此时文件已删——概率极低，彻底消除需把删文件下沉到
+            # redownload 的同一写事务（改动面更大，本次按预检方案处理）
+            plat = task.platform or "netease"
+            if models.find_active_task(task.song_id, plat):
+                pre_skipped += 1
+                continue
+            song = get_song(task.song_id, plat)
+            # 失败记录无 file_path（或文件本就不存在）时视为无需删文件
+            if song and song.file_path:
+                _ok, file_err = _delete_song_file(song.file_path)
+                if file_err:
+                    file_failed += 1
+                    if len(file_details) < _BATCH_DETAIL_MAX:
+                        file_details.append({"pk": pk, "msg": file_err})
+                    continue
+            targets.append(pk)
+
+    result = _get_task_manager().redownload(targets)
+    # enqueued 按歌曲计（同歌多条记录只入队一条），skipped_active / missing 按记录计
+    enqueued = result.get("enqueued", 0)
+    skipped_active = result.get("skipped_active", 0) + pre_skipped
+    missing = result.get("missing", 0)
+
+    if enqueued > 0:
+        msg = f"已重新加入{enqueued} 首到下载队列"
+        if file_failed > 0:
+            msg += f"；{file_failed} 条因文件删除失败未重新下载"
+        if skipped_active > 0:
+            tail = "未删除文件也未重新下载" if delete_file else "未重新下载"
+            msg += f"；{skipped_active} 条存在未完成的下载任务，{tail}"
+    elif file_failed > 0:
+        msg = "本地文件删除失败，未重新下载"
+    elif skipped_active > 0:
+        msg = ("选中的记录存在未完成的下载任务，未删除文件，无法重新下载"
+               if delete_file
+               else "选中的记录存在未完成的下载任务，无法重新下载")
+    else:
+        msg = "没有可重新下载的记录"
+
+    return jsonify({
+        "code": 0,
+        "msg": msg,
+        "data": {
+            "enqueued": enqueued,
+            "skipped_active": skipped_active,
+            "missing": missing,
+            "file_failed": file_failed,
+            "file_details": file_details,
+        },
+    })
 
 
 def _resolve_output_dir() -> Path:
@@ -800,19 +1040,62 @@ def retry_failed():
 # ======================================================================
 @api_bp.route("/tasks")
 def get_tasks():
-    """获取当前活跃任务（pending + downloading + paused）
+    """分页获取在途任务（pending + downloading + paused）
 
-    额外返回两个全局标志：
-        paused_all: 是否处于「暂停全部」状态
-        has_active: 是否存在未暂停的在途任务（驱动导航栏"下载中/空闲"指示器，
-                    避免全部暂停时恒显"下载中"）
+    参数：
+        page (默认 1)
+        per_page (默认 50，上限 200)
+        status (可选: pending/downloading/paused；非法值 400)
+
+    响应：
+        data     当前页任务（含 account_name），排序为「下载中置顶 + created_at + pk」
+        total    过滤后的记录数；pages / page / per_page 为分页元信息
+        counts   全量在途状态计数（**不随 status 筛选变化**），驱动徽章与批量按钮
+        paused_all / has_active  全局标志（保留字段，前端与既有测试依赖）
     """
+    # page 必须设上限：offset = (page-1)*per_page 超过 int64 时 sqlite3 抛
+    # OverflowError（表现为 500 HTML 页，破坏 JSON 契约）
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
+    per_page = _safe_int(request.args.get("per_page", 50), 50, lo=1, hi=200)
+    status = (request.args.get("status") or "").strip()
+    if status and status not in ACTIVE_TASK_STATUSES:
+        return jsonify({"code": 1,
+                        "msg": f"无效的 status 参数: {status}"
+                               f"（可选: pending/downloading/paused）"}), 400
+
+    total, counts, rows = models.query_active_tasks_page(page, per_page, status or None)
     tm = _get_task_manager()
+    pages = (total + per_page - 1) // per_page if total else 0
     return jsonify({
         "code": 0,
-        "data": tm.get_active_tasks(),
+        "data": rows,
+        "total": total,
+        "pages": pages,
+        "page": page,
+        "per_page": per_page,
+        "counts": counts,
         "paused_all": tm.is_globally_paused(),
-        "has_active": tm.has_active_task(),
+        # 与 has_runnable_task 等价，但取自同一读快照：少一次建连，且与 counts 自洽
+        "has_active": (counts["pending"] + counts["downloading"]) > 0,
+    })
+
+
+@api_bp.route("/tasks/status")
+def get_tasks_status():
+    """轻量在途状态（全站轮询专用）
+
+    响应体与在途任务数 N 无关（≤1KB），整个请求只建 2 个连接：
+    before_request 的 get_user + get_active_task_summary。
+    paused_all 取内存态，不建连。
+    """
+    tm = _get_task_manager()
+    counts, has_active, downloading = tm.get_task_summary()
+    return jsonify({
+        "code": 0,
+        "has_active": has_active,
+        "paused_all": tm.is_globally_paused(),
+        "counts": counts,
+        "downloading": downloading,
     })
 
 
@@ -1271,6 +1554,96 @@ def get_accounts():
         d = acc.to_dict(monthly_downloaded=_monthly_downloaded(acc.id))
         data.append(d)
     return jsonify({"code": 0, "data": data})
+
+
+# 收藏歌单上游单次拉取量 / 总量上限 / 上游请求次数上限（均超出即截断并告警）
+_USER_PLAYLIST_PAGE = 100
+_USER_PLAYLIST_MAX = 1000
+# 迭代上限：上游若忽略 offset 一直返回同一批，按 id 去重后 items 不再增长，
+# 仅有 while len(items) < MAX 的条件会永不退出（请求线程挂死），必须独立封顶
+_USER_PLAYLIST_MAX_PAGES = 10
+
+
+@api_bp.route("/accounts/<int:aid>/playlists")
+def get_account_playlists(aid: int):
+    """获取指定账号的全部歌单（自建 + 收藏），本地分页
+
+    参数：page（默认 1，1..10000）、per_page（默认 100，1..100）
+    返回：{"code":0, "data": {"items":[{id,name,track_count,creator,subscribed,privacy,
+            cover_img_url,play_count,description}], "total","page","per_page","pages","truncated"}}
+    """
+    acc = get_account(aid)
+    if not acc:
+        return jsonify({"code": 1, "msg": "账号不存在"})
+    # 后端兜底：前端已按平台拦截，仍防直连调用
+    if acc.platform != "netease":
+        return jsonify({"code": 1, "msg": "暂仅支持网易云账号获取歌单"})
+    if not (acc.cookie or "").strip():
+        return jsonify({"code": 1, "msg": "该账号未配置 Cookie，请先登录"})
+
+    try:
+        # uid 不落库：每次用该账号 Cookie 现取 /user/account 的 account.id
+        client = _create_client(cookie=acc.cookie, platform=acc.platform)
+        info = client.get_account_info()
+        if (info or {}).get("code") != 200:
+            return jsonify({"code": 1, "msg": "账号登录态校验失败，请检查 Cookie 或重新扫码"})
+        # /user/account 未登录时也可能返回 code=200（account/profile 为空），须单独判定
+        if not (info.get("profile") or {}):
+            logger.warning("网易云 Cookie 未生效(profile 为空): %s", acc.name)
+            return jsonify({"code": 1, "msg": "账号登录已失效，请重新扫码登录后重试"})
+        account_obj = info.get("account") or {}
+        uid = str(account_obj.get("id") or "").strip()
+        if not uid:
+            return jsonify({"code": 1, "msg": "未能获取账号 uid，请重新登录后重试"})
+
+        # 上游全量拉取 + 本地分页：规避上游 limit 页大小的不确定性，
+        # 保证每页行数与 total 准确
+        items: list[dict] = []
+        offset = 0
+        seen_ids: set[str] = set()
+        hit_limit = False
+        for _ in range(_USER_PLAYLIST_MAX_PAGES):
+            if len(items) >= _USER_PLAYLIST_MAX:
+                hit_limit = True
+                break
+            res = client.get_user_playlists(uid, limit=_USER_PLAYLIST_PAGE,
+                                            offset=offset)
+            batch = res.get("items") or []
+            # 按 id 去重：上游若忽略 offset 会重复返回同一批
+            for it in batch:
+                key = str(it.get("id"))
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                items.append(it)
+            if not batch or not res.get("has_more"):
+                break
+            offset += _USER_PLAYLIST_PAGE
+        else:
+            # 循环正常跑完 _USER_PLAYLIST_MAX_PAGES 次仍 has_more：上游给出更多
+            # 但本次不再继续拉，按截断处理
+            hit_limit = True
+        truncated = hit_limit or len(items) >= _USER_PLAYLIST_MAX
+        if truncated:
+            logger.warning("账号 %s 歌单数达到上限（%d 个 / %d 次上游请求），结果已截断",
+                           acc.name, _USER_PLAYLIST_MAX, _USER_PLAYLIST_MAX_PAGES)
+
+        page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=10000)
+        per_page = _safe_int(request.args.get("per_page", 100), 100, lo=1, hi=100)
+        total = len(items)
+        pages = (total + per_page - 1) // per_page if total else 0
+        page_items = items[(page - 1) * per_page: page * per_page]
+        return jsonify({"code": 0, "data": {
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "pages": pages,
+            "truncated": truncated,
+        }})
+    except Exception as e:
+        logger.exception("获取账号歌单失败: %s", e)
+        return jsonify({"code": 1, "msg": str(e)})
 
 
 @api_bp.route("/accounts", methods=["POST"])
@@ -1891,6 +2264,42 @@ def discover_search_download():
     msg = (f"共 {result['total']} 首：入队 {result['enqueued']}，排除 {result['excluded']}，"
            f"跳过(已下载/进行中/曾失败) {result['skipped']}")
     return jsonify({"code": 0, "data": result, "msg": msg})
+
+
+@api_bp.route("/discover/album-songs")
+def discover_album_songs():
+    """获取专辑内歌曲列表（展示用，不下载、不应用排除过滤）
+
+    参数：album_id（必填，字符串透传）、platform（默认 netease，白名单回落）
+    返回：{"code":0, "data": {"items": [{"id","name","artists","fee"}], "total": N}}
+    """
+    album_id = (request.args.get("album_id") or "").strip()
+    if not album_id:
+        return jsonify({"code": 1, "msg": "缺少 album_id"})
+
+    try:
+        client = _get_client(_req_platform())
+        tracks = client.get_album_songs(album_id)
+        # 上游数组逐个归一（不列表推导式，遵循项目约定）
+        items = []
+        for t in tracks or []:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("id")
+            if tid is None or str(tid) == "":
+                logger.warning("专辑 %s 存在无 id 曲目，已跳过: name=%r",
+                               album_id, t.get("name"))
+                continue
+            items.append({
+                "id": str(tid),
+                "name": t.get("name") or "",
+                "artists": t.get("artists") or "",
+                "fee": _safe_int(t.get("fee"), 0, lo=0, hi=100),
+            })
+        return jsonify({"code": 0, "data": {"items": items, "total": len(items)}})
+    except Exception as e:
+        logger.exception("获取专辑曲目失败: %s", e)
+        return jsonify({"code": 1, "msg": str(e)})
 
 
 @api_bp.route("/discover/album-download", methods=["POST"])
