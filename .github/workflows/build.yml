@@ -4,9 +4,6 @@ on:
   push:
     tags:
       - '*'
-    tags-ignore:
-      # 0.9.0 只发 Docker 镜像流水线（用户指定），跳过 Windows/Linux/fpk 产物
-      - '0.9.0'
   workflow_dispatch:
 
 permissions:
