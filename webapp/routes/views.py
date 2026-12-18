@@ -11,7 +11,10 @@ from flask import Blueprint, render_template, redirect, url_for, request, sessio
 
 from auth import login_required, admin_required, current_user
 import models
-from models import db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD
+from models import (
+    db_conn, get_user_by_username, PLATFORM_NAMES, DEFAULT_ADMIN_PASSWORD,
+    ACCOUNT_PLATFORMS, SEARCH_PLATFORMS, PLAYLIST_PLATFORMS, FAV_PLATFORMS,
+)
 
 views_bp = Blueprint("views", __name__)
 
@@ -131,6 +134,9 @@ def login():
             session.pop("sso_optout", None)
             session.pop("fnos_uid", None)
             session.pop("fnos_username", None)
+            # 防御性清除「本次登录已展示的公告日期」：确保每次登录成功都重新弹
+            # 公告（session.clear() 已在 logout 做过，此处兜住残留边角）
+            session.pop("ann_shown_date", None)
             last_login_at = datetime.now()
             # F4 存量默认口令补置：仅 admin 账号——口令仍为公开默认值时补置
             # 首登强制改密（覆盖升级前从未改密的存量管理员）。置位一次后靠
@@ -224,12 +230,18 @@ def dashboard():
 @login_required()
 def playlists():
     """歌单管理页"""
+    def _opts(keys):
+        return [{"key": k, "name": PLATFORM_NAMES.get(k, k)} for k in keys]
+
     return render_template(
         "playlists.html",
         active_page="playlists",
         current_user=current_user(),
         platforms=AVAILABLE_PLATFORMS,
         platform_names=PLATFORM_NAMES,
+        search_platforms=_opts(SEARCH_PLATFORMS),
+        add_platforms=_opts(PLAYLIST_PLATFORMS),
+        fav_platforms=_opts(FAV_PLATFORMS),
     )
 
 
@@ -237,7 +249,10 @@ def playlists():
 @login_required()
 def accounts():
     """账号管理页"""
-    return render_template("accounts.html", active_page="accounts", current_user=current_user())
+    return render_template("accounts.html", active_page="accounts",
+                           current_user=current_user(),
+                           account_platforms=ACCOUNT_PLATFORMS,
+                           platform_names=PLATFORM_NAMES)
 
 
 @views_bp.route("/history")

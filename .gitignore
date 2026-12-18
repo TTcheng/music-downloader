@@ -72,6 +72,8 @@ downloads.db*
 accounts_export_*.json
 # secret_key：Flask session 签名密钥（明文，泄露可伪造管理员登录态），严禁入库
 secret_key
+# announcement_cache.json：公告抓取缓存（运行时状态，位于 DB 同目录），不入库
+announcement_cache.json
 downloads/
 log/
 *.log
@@ -122,3 +124,8 @@ release.bat
 deen-data/
 deen-downloads/
 deen-logs/
+
+# Apple Music (amdl) 运行时数据目录：账号会话(apiToken/cookies/mediaUserToken)、
+# 设备密钥(keys/*.key)、数据库、诊断日志，严禁入库。
+# 根锚定，避免误忽略源码目录 core/apple/
+/apple/

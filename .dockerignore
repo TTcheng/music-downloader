@@ -60,6 +60,8 @@ api/data/
 # keeps the Windows executables out of the Linux image.
 api/*-win-x64.exe
 api/*_win.exe
+# AMDL 的 Windows 构建（api/amdl.exe）同属 Windows 二进制
+api/amdl.exe
 
 # Env files
 .env

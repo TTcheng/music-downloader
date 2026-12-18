@@ -2,6 +2,75 @@
 
 本文件记录各版本变更内容（最新版本在最前）。
 
+## 0.10.1（2026-12-17）
+
+### 重大变更
+
+- **Apple「热门歌单」伪榜单**：`/api/discover/playlists?platform=apple` 由「暂不支持」改为可用，用预设关键词（默认「热门歌单」）调 AMDL 目录搜索 `types=playlists` 返回歌单卡片，响应带 `pseudo`/`has_more`/`next_offset`；非官方榜单，顺序为 Apple 相关性
+- **Apple 分类词表**：`/api/discover/categories?platform=apple` 静态返回预设关键词表（首项「热门歌单」，无「全部」）；「官方排行榜」仍返回「暂不支持」（AMDL 无 charts 接口）
+- **Apple 热门子页 UI**：平台选 Apple Music 时「热门歌单」子标签可见、「官方排行榜」隐藏、排序下拉隐藏；从榜单子页切到 Apple 自动跳「热门歌单」；翻页按 `has_more`/`next_offset`（offset 栈）
+- **「已添加」判定键**：`_addedMap` 对 Apple 改用 `playlists.external_id`（`pl.…`），修复发现页卡片与我的歌单判定不一致
+- **Apple 下载固定单线程**：AMDL 运行配置固定 `download.max_running_jobs=1` / `download.max_parallel_downloads=1`（默认 3×16）；两键为重启类，`pending_restart` 命中时 `POST /api/v1/system/restart` 原地重启并等待生效；锁定剔除或重启失败写入 `_config_error`（`/api/apple/status` 可见）不阻断启动
+
+### 其他
+
+- Apple 热门歌单每页上限 50（AMDL 搜索上限），三平台仍 1..100；新增 `offset` 查询参数（优先于 `page`），`order` 对 Apple 无语义但仍校验白名单
+- 搜索歌单命中不含曲目数与播放量，卡片不展示；封面 `{w}x{h}` 模板替换为 300，未替换成功则置空；词表加载失败/为空时前端兜底为「热门歌单」
+- 新增测试 `test_apple_hot.py`；`test_discover_routes` T6 与 `test_apple_routes` AR2 断言按新契约更新；`test_apple_bridge` AB7–AB12 与 `test_apple_client` AC4 覆盖单线程重启链路；版本升至 0.10.1（version.txt / README / 技术文档 / test_app_smoke / api.py 模块头）
+
+## 0.10.0（2026-12-16）
+
+### 重大变更
+
+- **Apple Music 集成（AMDL）**：内置 `api/amdl`（Linux）/`api/amdl.exe`（Windows）子进程桥（`AmdlBridge` + `core/apple/client.py`），设置页新增 Apple 区块与管理员登录代理（含两步验证），状态接口 `GET /api/apple/status`
+- **Apple 目录搜索与预览**：搜索支持 Apple Music 平台与歌单类型（按 `has_more`/`next_offset` 翻页，响应带 `url`）；专辑/歌单预览支持 `kind=album|playlist`；列表不显示总数
+- **Apple 下载桥**：单曲/专辑/歌单下载经 AMDL 作业，缓存到 `<output_dir>/.apple-cache` 后按 Deen 命名规则搬运（移动）、大小校验、落库歌曲与任务状态，搬运后清理 AMDL 记录
+- **Apple 歌单关注与同步**：支持目录歌单链接/`pl.` ID；新增 `playlists.external_id` 与合成 id（`8000000000000` 起）；同步复用既有判定顺序并经 `AppleManager` 入队
+- **未知平台严格校验**：8 个发现页端点改为空串回落 netease、非空未知值 400；Apple 在榜单/热门/分类返回「暂不支持」；`test_discover_routes` T6 同步更新
+- **Apple 独立失败原因**：新增 13 个 `apple.*` reason_code 与文案（`apple.not_enabled` 随开关移除）；任务以 `platform='apple'`、`account_id=NULL` 复用
+- **Apple 账号统一管理**：账号管理页新增「Apple Music」页签与只读卡片，账号落 `accounts` 表（`external_id`/`region`），AMDL 为真相源支持登录/对账/启停/设为默认/测试/登出/删除，写操作仅管理员
+- **Apple 服务设置对齐**：设置页删除「启用 Apple Music」开关与登录区块（`apple_enabled`/`apple.not_enabled` 移除），改为 AMDL 服务端口与启停（运行中禁改端口）；状态与账号列表全员只读
+
+### 修复
+
+- **Apple 单曲任务永久卡 `pending`**：AMDL 单曲解析为专辑记录后不再返回 pending 条目，原逻辑按 `q=<song_id>` 查记录恒为空且无超时；现改为 `album_hint` 直读记录、pending 消失后按 5→10→20→30s 退避重提交原 URL 换取权威资源，180s 未收敛则以 `apple.pending_failed` 终态，可重试
+
+### 其他
+
+- 新增 `apple_jobs` 旁表与 `playlists.external_id` 自动补列迁移；不新增 `level_apple`，Apple 音质使用独立设置键
+- 新增 8 个 `apple_*` 设置键（启用/自动启动/端口 45604/storefront/无损格式/音质优先级/超时/缓存目录）
+- 打包/CI/Dockerfile 纳入 AMDL 二进制与执行位；`DEEN_BUILD_WITHOUT_AMDL=1` 可跳过内置（AGPL-3.0 合规开关）；`api/readme.txt` 补充来源与许可
+- 新增测试：`test_apple_client/bridge/mover/manager/playlist/routes/accounts.py`
+- 导入/导出账号自动跳过/排除 Apple 行（Apple 账号无 Cookie 可导出）；`accounts` 表新增列由 `init_db` 自动补列迁移，旧库原地可用
+
+## 0.9.1（2026-12-14）
+
+### 重大变更
+
+- **弹窗公告**：登录后弹窗，内容取自 `anncmnt.jyzone.cn/deen-music-dl.md`；服务端启动 20 秒后首抓、之后每 12 小时一次，浏览器不直连源站
+- **「不再提示」按公告日期**：记录用户已屏蔽日期（`users.announcement_dismissed_date`），仅当新一期日期更大才再弹；日期由服务端写入，前端不可传参
+- **公告按期分节**：文档按 `## YYYY.MM.DD` 分节，只弹最新一期；无可用日期节则整篇不弹并告警
+- **弹窗公告交互调整**：去掉「查看全部」与右上角 ×，点遮罩 / 按 ESC 也不再关闭，唯一出口是「知道了」；「不再提示」改为左下角「不再显示此广告」勾选框，勾选只记意图，点「知道了」时才提交（提交失败也关闭并提示）
+- **每次登录只弹一次改由服务端 session 控制**：去掉前端 `sessionStorage` 与 800ms 延迟，登录跳转后立刻弹，同一会话内切页/刷新不再弹；总览页「总览」后新增【查看最新公告】，可绕过已读查看最新一期，无公告时提示「暂无最新公告」
+- **弹窗公告配置固化**：弹窗公告永久启用、源地址固定为 `https://anncmnt.jyzone.cn/deen-music-dl.md`（开发者写死，不读数据库）；设置页「弹窗公告」卡片（开关、源地址、立即刷新）整卡移除，`/api/settings` 不再下发两项、PUT 两键被忽略
+- **弹窗右上角【获取最新公告】**：所有登录用户可点击重新抓取源站并刷新弹窗内容；服务端全局 60 秒节流（重复点击/并发仅一次真实抓取，冷却中返回 429），前端按钮禁用并显示剩余秒数，冷却内点击不发请求
+- **二级标题移到正文开头**：公告的 `## 日期` 节标题不再作为日期徽标显示在标题栏（一级标题右侧），改为按源文原样保留为正文开头的二级标题；标题栏仅显示公告标题
+- **刷新后默认不勾选**：点击【获取最新公告】且刷新成功、内容有变化时，「不再显示此广告」恢复为未勾选可勾选（覆盖此前已屏蔽导致的已勾选禁用态）
+
+### 修复
+
+- **保存不可写下载目录导致下载失败**：`PUT /api/settings` 在 `output_dir` 被修改时校验新目录可读写（实际建目录并写读探针文件，兼容 Win/Linux 权限差异），不通过则拒绝保存并提示「当前设置下载目录无读写权限，请检查」；默认目录保持不变
+
+### 其他
+
+- 正文用本地 vendor `marked 18.4.1` + `DOMPurify 3.5.1` 渲染（不走 CDN）；链接限 https 且 host 属公告源域名，图片剥离
+- 设置项 `announcement_enabled` / `announcement_url` 与设置页「立即刷新」已移除（源地址与启用状态写死）；抓取周期固定 12 小时，不可配置
+- 抓取失败保留旧缓存并退避重试（30m→1h→2h→6h）；缓存超 7 天不展示；GB18030 源文档自动解码并告警
+- `GET /api/announcement` 支持 `?force=1`（只绕过已读与「本次登录已展示」、不写 session 标记），返回体新增 `dismissed` 字段；前端已读状态全部移除
+- `POST /api/announcement/refresh` 改为所有登录用户可用：成功返回最新公告快照并推进 `session["ann_shown_date"]`，失败保留旧缓存且同样占用 60 秒冷却；`GET /api/announcement/status` 仍仅管理员
+
+
+
 ## 0.9.0（2026-12-12）
 
 ### 重大变更
